@@ -4930,7 +4930,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("dispatch"));
+        list.note_program("dispatch", || self.program_name());
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
@@ -5381,14 +5381,11 @@ impl State {
     }
 
     /// What a draw or dispatch runs, for the device-removed report of a
-    /// build without diagnostics (`HostList::note_program`): its kind and
-    /// the pipeline, whose name is its programs'.
+    /// build without diagnostics (`HostList::note_program`): the pipeline's
+    /// name (its programs'), shared with the pipeline.
     #[cfg(not(feature = "diagnostics"))]
-    fn program_text(&self, kind: &str) -> String {
-        match crate::pipeline::host_pipeline(self.pipeline as This) {
-            Some(p) => format!("{kind} {}", p.name),
-            None => kind.to_owned(),
-        }
+    fn program_name(&self) -> Option<std::sync::Arc<str>> {
+        crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.clone())
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -5759,7 +5756,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("mesh"));
+            list.note_program("mesh", || self.program_name());
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -7224,7 +7221,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("draw"));
+            list.note_program("draw", || self.program_name());
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -7605,7 +7602,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("indexed"));
+            list.note_program("indexed", || self.program_name());
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -7840,7 +7837,7 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program("indirect", || self.program_name());
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,

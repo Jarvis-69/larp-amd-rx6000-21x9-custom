@@ -3172,7 +3172,28 @@ const LEASE_BEHIND: usize = 2;
 pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
-type Note = (String, Option<(u64, u64)>);
+type Note = (NoteText, Option<(u64, u64)>);
+
+/// What a device-removed note says ([`HostList::note_op`], [`HostList::note_program`]): a text made
+/// when noted (diagnostics builds), or a draw's or dispatch's kind and its pipeline's name, joined
+/// into text only when a report reads it. A draw notes no text of its own: the name is shared with
+/// the pipeline, so noting costs no allocation (the notes are on the title's recording threads, at
+/// every draw while `LARP_D3D12_DRED` is set, which the launcher's `gpu_debug = on` does).
+pub(crate) enum NoteText {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    Text(String),
+    Program(&'static str, Option<std::sync::Arc<str>>),
+}
+
+impl std::fmt::Display for NoteText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoteText::Text(text) => f.write_str(text),
+            NoteText::Program(kind, Some(name)) => write!(f, "{kind} {name}"),
+            NoteText::Program(kind, None) => f.write_str(kind),
+        }
+    }
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -11355,7 +11376,7 @@ impl Host {
                                 // (all of them: the one the card stopped in may be the
                                 // list's first, as vkd3d-proton's breadcrumbs showed)
                                 for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    tracing::warn!("  unfinished list {n} command: {}", note.0.to_string().chars().take(6000).collect::<String>());
                                 }
                             }
                             wait_long(self.event, "a host submission");
@@ -11802,7 +11823,7 @@ impl HostList {
                 // ...}`, which the sums by placement read): a dispatch's
                 // note runs to thousands of characters, and cut at 300
                 // those sums saw only the shortest notes.
-                let full = &notes[i].0;
+                let full = notes[i].0.to_string();
                 let mut text: String = full.chars().take(300).collect();
                 if text.len() < full.len()
                     && let Some(at) = full.rfind(" {mem ")
@@ -12432,29 +12453,34 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            self.marker(what, range);
+            self.marker(NoteText::Text(what), range);
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
         }
     }
 
     /// In a build without diagnostics, with device-removed data on: notes
     /// the program the title's draw or dispatch about to be recorded runs
-    /// (`what`: its kind and the pipeline's name), as [`HostList::note_op`]
-    /// notes the whole command in a diagnostics build. Called where that
-    /// is, so the report reads the two alike; with nothing else noted, a
-    /// command of the layer's own has no marker before it.
+    /// (`kind`, and `name`: the pipeline's name, shared), as
+    /// [`HostList::note_op`] notes the whole command in a diagnostics build.
+    /// Called where that is, so the report reads the two alike; with nothing
+    /// else noted, a command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
-    pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
+    pub(crate) fn note_program(&self, kind: &'static str, name: impl FnOnce() -> Option<std::sync::Arc<str>>) {
         if dred_on() {
-            self.marker(what(), None);
+            self.marker(NoteText::Program(kind, name()), None);
         }
     }
 
-    /// A marker command with `what` as its text, and the text kept in the
-    /// order recorded: the runtime's history of a list has the marker
-    /// commands and not their texts, so the k-th marker is the k-th note.
-    fn marker(&self, what: String, range: Option<(u64, u64)>) {
-        let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+    /// A marker command, and `what` kept in the order recorded: the
+    /// runtime's history of a list has the marker commands and not their
+    /// texts, so the k-th marker is the k-th note. The marker's own text is
+    /// the note's in a diagnostics build (for a capture tool) and empty in
+    /// others, where it was made into text at every draw for nothing.
+    fn marker(&self, what: NoteText, range: Option<(u64, u64)>) {
+        #[cfg(feature = "diagnostics")]
+        let text: Vec<u16> = what.to_string().encode_utf16().chain([0]).collect();
+        #[cfg(not(feature = "diagnostics"))]
+        let text: &[u16] = &[0];
         const UNICODE: u32 = 0;
         // SAFETY: an open list; the marker is copied when recorded.
         unsafe {
@@ -14076,7 +14102,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             #[cfg(feature = "diagnostics")]
             if i < noted {
                 for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.to_string().chars().take(6000).collect::<String>());
                 }
             }
         }
