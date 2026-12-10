@@ -230,6 +230,7 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::phase_order(&hash, image.base());
+    crate::hooks::phase_queue_room(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     // SysDependency job futex (byte-checked; LARP_JOB_FUTEX=0 disables).
     crate::hooks::job_futex(image.base());
