@@ -1,6 +1,7 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
 
+use super::complex::ComplexConvolution;
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
     fft1024, pack_zero_padded_input, r2c_unpack,
@@ -26,6 +27,62 @@ fn ring_next(head: usize, len: usize) -> usize {
     if head + 1 == len { 0 } else { head + 1 }
 }
 
+/// The title's partitioned frequency-domain IR for a mono 1024-sample
+/// convolution stream: whole partitions of `FFT_SIZE` floats, without the
+/// sentinel partition that may end them.
+fn title_ir(desc: &StreamDesc) -> Option<&[f32]> {
+    let (kind, frames, channels, ir_floats, ir) = (
+        desc.kind,
+        desc.frames,
+        desc.channels,
+        desc.ir_floats,
+        desc.ir,
+    );
+    if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
+        return None;
+    }
+    let mut num_partitions = (ir_floats as usize) / FFT_SIZE;
+    if num_partitions == 0 {
+        return None;
+    }
+    // The title's IR is f32-aligned, the same contract as Command.input/output.
+    debug_assert!(ir.is_aligned());
+    // SAFETY: num_partitions * FFT_SIZE floats of the title's, per StreamDesc.
+    let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * FFT_SIZE) };
+    if ir_slice[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {
+        num_partitions -= 1;
+    }
+    if num_partitions == 0 {
+        return None;
+    }
+    Some(&ir_slice[..num_partitions * FFT_SIZE])
+}
+
+/// A mono 1024-sample convolution stream in the form `LARP_DSP_FFT` picked.
+pub(super) enum Convolution {
+    /// The 1024-point real FFT (the default).
+    RealFft(ConvolutionState),
+    /// `LARP_DSP_FFT=0`: the 2048-point complex FFT used before.
+    Complex(ComplexConvolution),
+}
+
+impl Convolution {
+    pub(super) fn from_desc(desc: &StreamDesc, real_fft: bool) -> Option<Self> {
+        if real_fft {
+            ConvolutionState::from_desc(desc).map(Self::RealFft)
+        } else {
+            title_ir(desc).map(|ir| Self::Complex(ComplexConvolution::new(ir)))
+        }
+    }
+
+    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        match self {
+            Self::RealFft(conv) => conv.process(input, output, gains),
+            Self::Complex(conv) => conv.process(input, output, gains),
+        }
+    }
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
@@ -37,30 +94,8 @@ pub(super) struct ConvolutionState {
 impl ConvolutionState {
     /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
     pub(super) fn from_desc(desc: &StreamDesc) -> Option<Self> {
-        let (kind, frames, channels, ir_floats, ir) = (
-            desc.kind,
-            desc.frames,
-            desc.channels,
-            desc.ir_floats,
-            desc.ir,
-        );
-        if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
-            return None;
-        }
-        let mut num_partitions = (ir_floats as usize) / FFT_SIZE;
-        if num_partitions == 0 {
-            return None;
-        }
-        // The title's IR is f32-aligned, the same contract as Command.input/output.
-        debug_assert!(ir.is_aligned());
-        // SAFETY: num_partitions * FFT_SIZE floats of the title's, per StreamDesc.
-        let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * FFT_SIZE) };
-        if ir_slice[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {
-            num_partitions -= 1;
-        }
-        if num_partitions == 0 {
-            return None;
-        }
+        let ir_slice = title_ir(desc)?;
+        let num_partitions = ir_slice.len() / FFT_SIZE;
         let mut ir_partitions = Vec::with_capacity(num_partitions);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
@@ -80,6 +115,8 @@ impl ConvolutionState {
         })
     }
 
+    // Out of line, so a CPU profile names the form that ran.
+    #[inline(never)]
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
@@ -128,9 +165,8 @@ impl ConvolutionState {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
     use super::*;
+    use crate::modules::dsp::complex::fft as complex_fft;
     use crate::modules::dsp::test_desc;
 
     #[test]
@@ -219,240 +255,6 @@ mod tests {
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
     }
 
-    /// Upstream `origin/main` (`#1585`) split-SoA 2048-point radix-2 FFT and
-    /// partitioned convolution, kept as both numerical oracle and release
-    /// benchmark baseline.
-    struct RefFftPlan {
-        bit_rev: [u16; FFT_SIZE],
-        fwd_re: Vec<f32>,
-        fwd_im: Vec<f32>,
-        inv_re: Vec<f32>,
-        inv_im: Vec<f32>,
-    }
-
-    fn ref_fft_plan() -> &'static RefFftPlan {
-        static PLAN: OnceLock<RefFftPlan> = OnceLock::new();
-        PLAN.get_or_init(|| {
-            const REF_LOG2: u32 = FFT_SIZE.trailing_zeros();
-            let mut bit_rev = [0u16; FFT_SIZE];
-            let shift = u16::BITS - REF_LOG2;
-            for (i, slot) in bit_rev.iter_mut().enumerate() {
-                *slot = (i as u16).reverse_bits() >> shift;
-            }
-            let mut fwd_re = Vec::with_capacity(FFT_SIZE - 1);
-            let mut fwd_im = Vec::with_capacity(FFT_SIZE - 1);
-            let mut inv_re = Vec::with_capacity(FFT_SIZE - 1);
-            let mut inv_im = Vec::with_capacity(FFT_SIZE - 1);
-            for stage in 0..REF_LOG2 {
-                let half = 1usize << stage;
-                let len = (half << 1) as f64;
-                for k in 0..half {
-                    let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
-                    let (sin, cos) = angle.sin_cos();
-                    let (c, s) = (cos as f32, sin as f32);
-                    fwd_re.push(c);
-                    fwd_im.push(-s);
-                    inv_re.push(c);
-                    inv_im.push(s);
-                }
-            }
-            RefFftPlan {
-                bit_rev,
-                fwd_re,
-                fwd_im,
-                inv_re,
-                inv_im,
-            }
-        })
-    }
-
-    #[inline(always)]
-    fn ref_fft_butterfly_block(
-        are: &mut [f32],
-        aim: &mut [f32],
-        bre: &mut [f32],
-        bim: &mut [f32],
-        wr: &[f32],
-        wi: &[f32],
-    ) {
-        let len = are
-            .len()
-            .min(aim.len())
-            .min(bre.len())
-            .min(bim.len())
-            .min(wr.len())
-            .min(wi.len());
-        let are = &mut are[..len];
-        let aim = &mut aim[..len];
-        let bre = &mut bre[..len];
-        let bim = &mut bim[..len];
-        let wr = &wr[..len];
-        let wi = &wi[..len];
-        for k in 0..len {
-            let (ar, ai) = (are[k], aim[k]);
-            let (br, bi) = (bre[k], bim[k]);
-            let (cr, ci) = (wr[k], wi[k]);
-            let tr = br * cr - bi * ci;
-            let ti = br * ci + bi * cr;
-            are[k] = ar + tr;
-            aim[k] = ai + ti;
-            bre[k] = ar - tr;
-            bim[k] = ai - ti;
-        }
-    }
-
-    fn ref_fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
-        const REF_LOG2: u32 = FFT_SIZE.trailing_zeros();
-        let plan = ref_fft_plan();
-        for i in 0..FFT_SIZE {
-            let j = plan.bit_rev[i] as usize;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let (tw_re, tw_im) = if inverse {
-            (plan.inv_re.as_slice(), plan.inv_im.as_slice())
-        } else {
-            (plan.fwd_re.as_slice(), plan.fwd_im.as_slice())
-        };
-        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
-            let (ar, br) = (rc[0], rc[1]);
-            let (ai, bi) = (ic[0], ic[1]);
-            rc[0] = ar + br;
-            rc[1] = ar - br;
-            ic[0] = ai + bi;
-            ic[1] = ai - bi;
-        }
-        let (c0r, c0i, c1r, c1i) = (tw_re[1], tw_im[1], tw_re[2], tw_im[2]);
-        for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-            let (t0r, t0i) = (rc[2] * c0r - ic[2] * c0i, rc[2] * c0i + ic[2] * c0r);
-            let (t1r, t1i) = (rc[3] * c1r - ic[3] * c1i, rc[3] * c1i + ic[3] * c1r);
-            let (a0r, a0i, a1r, a1i) = (rc[0], ic[0], rc[1], ic[1]);
-            rc[0] = a0r + t0r;
-            ic[0] = a0i + t0i;
-            rc[2] = a0r - t0r;
-            ic[2] = a0i - t0i;
-            rc[1] = a1r + t1r;
-            ic[1] = a1i + t1i;
-            rc[3] = a1r - t1r;
-            ic[3] = a1i - t1i;
-        }
-        for stage in 2..REF_LOG2 {
-            let half = 1usize << stage;
-            let step = half << 1;
-            let wr = &tw_re[(half - 1)..(half - 1 + half)];
-            let wi = &tw_im[(half - 1)..(half - 1 + half)];
-            for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
-                let (are, bre) = rc.split_at_mut(half);
-                let (aim, bim) = ic.split_at_mut(half);
-                ref_fft_butterfly_block(are, aim, bre, bim, wr, wi);
-            }
-        }
-    }
-
-    struct ReferenceConvolution {
-        ir_re: Vec<f32>,
-        ir_im: Vec<f32>,
-        num_partitions: usize,
-        ring_re: Vec<f32>,
-        ring_im: Vec<f32>,
-        ring_head: usize,
-        fft_re: Box<[f32; FFT_SIZE]>,
-        fft_im: Box<[f32; FFT_SIZE]>,
-    }
-
-    impl ReferenceConvolution {
-        fn new(ir_slice: &[f32]) -> Self {
-            let num_partitions = ir_slice.len() / FFT_SIZE;
-            let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
-            let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
-            for p in 0..num_partitions {
-                let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-                for b in 0..HALF_BINS {
-                    ir_re.push(part[2 * b]);
-                    ir_im.push(part[2 * b + 1]);
-                }
-            }
-            Self {
-                ir_re,
-                ir_im,
-                num_partitions,
-                ring_re: vec![0.0; num_partitions * HALF_BINS],
-                ring_im: vec![0.0; num_partitions * HALF_BINS],
-                ring_head: 0,
-                fft_re: Box::new([0.0; FFT_SIZE]),
-                fft_im: Box::new([0.0; FFT_SIZE]),
-            }
-        }
-
-        fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-            self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
-            self.fft_re[BLOCK_SIZE..].fill(0.0);
-            self.fft_im.fill(0.0);
-
-            ref_fft(&mut self.fft_re, &mut self.fft_im, false);
-
-            let head = self.ring_head;
-            let head_offset = head * HALF_BINS;
-            self.ring_re[head_offset..head_offset + HALF_BINS]
-                .copy_from_slice(&self.fft_re[..HALF_BINS]);
-            self.ring_im[head_offset..head_offset + HALF_BINS]
-                .copy_from_slice(&self.fft_im[..HALF_BINS]);
-
-            let split = head_offset + HALF_BINS;
-            let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
-            let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
-            let (ir_re_first, ir_re_second) = self.ir_re.split_at(split);
-            let (ir_im_first, ir_im_second) = self.ir_im.split_at(split);
-
-            let acc_re = &mut self.fft_re[..HALF_BINS];
-            let acc_im = &mut self.fft_im[..HALF_BINS];
-            acc_re.fill(0.0);
-            acc_im.fill(0.0);
-            for (rr, ri, ir, ii) in [
-                (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
-                (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
-            ] {
-                for (((xr, xi), ir_p), ii_p) in rr
-                    .chunks_exact(HALF_BINS)
-                    .rev()
-                    .zip(ri.chunks_exact(HALF_BINS).rev())
-                    .zip(ir.chunks_exact(HALF_BINS))
-                    .zip(ii.chunks_exact(HALF_BINS))
-                {
-                    for b in 0..HALF_BINS {
-                        let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                        acc_re[b] += xr * ir_v - xi * ii_v;
-                        acc_im[b] += xr * ii_v + xi * ir_v;
-                    }
-                }
-            }
-
-            self.ring_head = ring_next(head, self.num_partitions);
-
-            self.fft_re[HALF_BINS] = 0.0;
-            self.fft_im[HALF_BINS] = 0.0;
-            for b in 1..HALF_BINS {
-                self.fft_re[FFT_SIZE - b] = self.fft_re[b];
-                self.fft_im[FFT_SIZE - b] = -self.fft_im[b];
-            }
-
-            ref_fft(&mut self.fft_re, &mut self.fft_im, true);
-
-            let gain_start = gains[0];
-            let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-            for (i, (dst, &re)) in output[..BLOCK_SIZE]
-                .iter_mut()
-                .zip(&self.fft_re[BLOCK_SIZE..FFT_SIZE])
-                .enumerate()
-            {
-                let gain = gain_start + gain_step * (i as f32);
-                *dst = re * IFFT_SCALE * gain;
-            }
-        }
-    }
-
     fn next_rand_f32(state: &mut u64) -> f32 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -484,12 +286,13 @@ mod tests {
             [-0.5, 1.25],
         ];
         let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        let (mut worst_abs, mut worst_rel) = (0.0f32, 0.0f32);
 
         for &num_partitions in &[1usize, 2, 3, 5, 8, 13, 64, 257] {
             let ir = make_random_ir(num_partitions, 0xA5A5_0000 + num_partitions as u64);
             let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
 
-            let mut ref_conv = ReferenceConvolution::new(&ir);
+            let mut ref_conv = ComplexConvolution::new(&ir);
             let mut conv = ConvolutionState::from_desc(&desc).expect("scalar convolution state");
 
             let blocks = if num_partitions <= 13 {
@@ -548,7 +351,45 @@ mod tests {
                     max_err / peak < 1e-4,
                     "{num_partitions} partitions: {max_err} against {peak} (block {block})"
                 );
+                worst_abs = worst_abs.max(max_err);
+                worst_rel = worst_rel.max(max_err / peak);
             }
+        }
+        eprintln!(
+            "real FFT against the complex FFT: largest difference {worst_abs:.3e}, \
+             {worst_rel:.3e} of its block's peak"
+        );
+    }
+
+    #[test]
+    fn switch_picks_the_form_and_the_complex_form_is_the_old_code() {
+        // Three partitions, then the sentinel partition both forms leave out.
+        let mut ir = make_random_ir(3, 0x0F0F_0000);
+        ir.resize(4 * FFT_SIZE, 0.0);
+        ir[3 * FFT_SIZE] = f32::from_bits(IR_SENTINEL);
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+
+        let mut real = Convolution::from_desc(&desc, true).expect("real-FFT form");
+        let mut complex = Convolution::from_desc(&desc, false).expect("complex-FFT form");
+        assert!(matches!(&real, Convolution::RealFft(c) if c.num_partitions == 3));
+        assert!(matches!(&complex, Convolution::Complex(_)));
+        let mut new = ConvolutionState::from_desc(&desc).unwrap();
+        let mut old = ComplexConvolution::new(&ir[..3 * FFT_SIZE]);
+
+        let mut rng = 0x2468_ACE0_1357_9BDF_u64;
+        let mut input = [0.0f32; BLOCK_SIZE];
+        let mut outs = [[0.0f32; BLOCK_SIZE]; 4];
+        for _ in 0..8 {
+            for s in &mut input {
+                *s = next_rand_f32(&mut rng);
+            }
+            let [real_out, new_out, complex_out, old_out] = &mut outs;
+            real.process(&input, real_out, [0.5, 1.0]);
+            new.process(&input, new_out, [0.5, 1.0]);
+            complex.process(&input, complex_out, [0.5, 1.0]);
+            old.process(&input, old_out, [0.5, 1.0]);
+            assert_eq!(outs[0], outs[1]);
+            assert_eq!(outs[2], outs[3]);
         }
     }
 
@@ -561,15 +402,15 @@ mod tests {
             std::array::from_fn(|i| ((i * 11) as f32 * 0.019).cos() * 0.5);
         re.copy_from_slice(&orig_re);
         im.copy_from_slice(&orig_im);
-        ref_fft(&mut re, &mut im, false);
-        ref_fft(&mut re, &mut im, true);
+        complex_fft(&mut re, &mut im, false);
+        complex_fft(&mut re, &mut im, true);
         let inv_n = 1.0 / (FFT_SIZE as f32);
         for i in 0..FFT_SIZE {
             let err_re = (re[i] * inv_n - orig_re[i]).abs();
             let err_im = (im[i] * inv_n - orig_im[i]).abs();
             assert!(
                 err_re < 1e-4 && err_im < 1e-4,
-                "ref_fft roundtrip mismatch at {i}: {err_re}, {err_im}"
+                "complex_fft roundtrip mismatch at {i}: {err_re}, {err_im}"
             );
         }
 
@@ -593,7 +434,7 @@ mod tests {
             let mut x_re = [0.0f32; FFT_SIZE];
             let mut x_im = [0.0f32; FFT_SIZE];
             x_re[..BLOCK_SIZE].copy_from_slice(&input);
-            ref_fft(&mut x_re, &mut x_im, false);
+            complex_fft(&mut x_re, &mut x_im, false);
             let head = step % partitions;
             ref_ring_re[head * HALF_BINS..(head + 1) * HALF_BINS]
                 .copy_from_slice(&x_re[..HALF_BINS]);
@@ -617,7 +458,7 @@ mod tests {
                 x_re[FFT_SIZE - b] = x_re[b];
                 x_im[FFT_SIZE - b] = -x_im[b];
             }
-            ref_fft(&mut x_re, &mut x_im, true);
+            complex_fft(&mut x_re, &mut x_im, true);
             for (i, &sample) in got.iter().enumerate() {
                 let gain = 0.5 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
                 let expected = x_re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
@@ -635,7 +476,7 @@ mod tests {
         for &num_partitions in &[1usize, 2, 7] {
             let ir = make_random_ir(num_partitions, 0x7777_0000 + num_partitions as u64);
             let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-            let mut ref_conv = ReferenceConvolution::new(&ir);
+            let mut ref_conv = ComplexConvolution::new(&ir);
             let mut conv = ConvolutionState::from_desc(&desc).expect("scalar convolution state");
 
             let mut clean = [0.0f32; BLOCK_SIZE];
@@ -700,16 +541,17 @@ mod tests {
         let mut output = [0.0f32; BLOCK_SIZE];
         let gains = [0.5f32, 0.95];
 
-        for &num_partitions in &[1usize, 8, 32, 64] {
+        for &num_partitions in &[1usize, 8, 32, 64, 128, 256] {
             let ir = make_random_ir(num_partitions, 0xBEEF_0000 + num_partitions as u64);
             let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-            let mut ref_conv = ReferenceConvolution::new(&ir);
+            let mut ref_conv = ComplexConvolution::new(&ir);
             let mut scalar_conv = ConvolutionState::from_desc(&desc).unwrap();
 
             let iters = match num_partitions {
                 1 => 20_000,
                 8 => 10_000,
-                _ => 4_000,
+                32 | 64 => 4_000,
+                _ => 1_000,
             };
 
             for _ in 0..200 {
@@ -738,7 +580,7 @@ mod tests {
                 ref_rounds[round] = ref_us;
                 scalar_rounds[round] = scalar_us;
                 eprintln!(
-                    "partitions={num_partitions:2} round {}/{ROUNDS}: main_ref={ref_us:6.2} us/blk, scalar_r2c={scalar_us:6.2} us/blk ({:.2}x)",
+                    "partitions={num_partitions:3} round {}/{ROUNDS}: complex_2048={ref_us:7.2} us/blk, real_1024={scalar_us:7.2} us/blk ({:.2}x)",
                     round + 1,
                     ref_us / scalar_us
                 );
@@ -746,8 +588,11 @@ mod tests {
 
             let ref_med = median5(ref_rounds);
             let scalar_med = median5(scalar_rounds);
+            let per_sample = 1e3 / BLOCK_SIZE as f64;
             eprintln!(
-                "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, scalar_r2c={scalar_med:6.2} us/blk (speedup={:.2}x)",
+                "partitions={num_partitions:3} median ({ROUNDS} alternating rounds): complex_2048={ref_med:7.2} us/blk ({:.1} ns/sample), real_1024={scalar_med:7.2} us/blk ({:.1} ns/sample) (speedup={:.2}x)",
+                ref_med * per_sample,
+                scalar_med * per_sample,
                 ref_med / scalar_med
             );
         }

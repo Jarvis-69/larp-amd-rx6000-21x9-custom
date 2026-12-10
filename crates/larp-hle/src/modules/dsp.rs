@@ -11,8 +11,9 @@
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
 //! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
-//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
-//! channel counts, or block sizes output silence.
+//! real-to-complex and complex-to-real FFT ([`fft`]); `LARP_DSP_FFT=0` keeps
+//! the 2048-point complex FFT used before ([`complex`]). Unsupported stream
+//! kinds, channel counts, or block sizes output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -20,10 +21,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
+mod complex;
 mod convolution;
 mod fft;
 
-use convolution::ConvolutionState;
+use convolution::Convolution;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -60,6 +62,13 @@ fn dsp_gain() -> f32 {
     })
 }
 
+/// Whether convolutions use the 1024-point real FFT (`LARP_DSP_FFT=0`: the
+/// 2048-point complex FFT they used before, two to three times as slow).
+fn real_fft() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DSP_FFT").is_none_or(|v| v != "0"))
+}
+
 pub struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
@@ -90,7 +99,7 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    convolution: Option<Convolution>,
 }
 
 /// One block of work.
@@ -203,7 +212,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        convolution: Convolution::from_desc(desc, real_fft()),
     });
     // SAFETY: checked non-null.
     unsafe {
