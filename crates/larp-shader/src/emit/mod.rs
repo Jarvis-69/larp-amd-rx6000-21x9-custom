@@ -261,7 +261,7 @@ pub fn direct_constants() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: the established passes (`127`); handle hoisting is opt-in.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -274,7 +274,9 @@ pub fn direct_constants() -> bool {
 ///   too (not part of the default), 512 a join inside a loop that a
 ///   branch's region is entered by from the side copied into each block
 ///   that branches to it (`255`: the default without it; `127`: without it
-///   and 128).
+///   and 128), 1024 a heap handle of a uniform index, and what its index is
+///   made from, made once in a block above the loops and branches that use it
+///   (larpcity#5949, not part of the default: `1791` is the default with it).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -283,8 +285,8 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
+/// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
