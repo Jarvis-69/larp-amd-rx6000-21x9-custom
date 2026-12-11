@@ -276,7 +276,10 @@ pub fn direct_constants() -> bool {
 ///   that branches to it (`255`: the default without it; `127`: without it
 ///   and 128), 1024 a heap handle of a uniform index, and what its index is
 ///   made from, made once in a block above the loops and branches that use it
-///   (larpcity#5949, not part of the default: `1791` is the default with it).
+///   (larpcity#5949, not part of the default: `1791` is the default with it),
+///   4096 backward guarded-demand simplification of selects and `and` guards
+///   (larpcity#5974, not part of the default: `4863` is the default with it,
+///   `5887` with both).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
