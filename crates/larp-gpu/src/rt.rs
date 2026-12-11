@@ -1477,6 +1477,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -2138,6 +2139,7 @@ pub(crate) fn heap_structures_cached(list: &HostList, hash: &str, cached: &mut (
     let id = list.id();
     let epoch = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
     if heap_structures_cache_hit(*cached, id, epoch) && made().is_some() {
+        list.note_rt_read();
         H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
         return true;
     }
@@ -2155,6 +2157,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2614,6 +2617,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         let copy_pool = from_range.is_some() && range.is_some();
+        l.note_rt_write();
         l.noted_barrier();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
@@ -3479,6 +3483,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Instance arrays, positions and structures written on this list.
+    l.note_rt_write();
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -4359,18 +4365,14 @@ unsafe fn global_barrier(
     access_after: D3D12_BARRIER_ACCESS,
 ) {
     if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        let global = D3D12_GLOBAL_BARRIER {
-            SyncBefore: sync_before,
-            SyncAfter: sync_after,
-            AccessBefore: access_before,
-            AccessAfter: access_after,
-        };
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-        };
-        unsafe { list7.Barrier(&[group]) };
+        // On a compute list as it may name it (`crate::barriers::record`).
+        crate::barriers::record_global(
+            &list7,
+            crate::barriers::Global {
+                sync: [sync_before.0 as u32, sync_after.0 as u32],
+                access: [access_before.0 as u32, access_after.0 as u32],
+            },
+        );
     } else {
         unsafe { list.ResourceBarrier(&[uav_barrier()]) };
     }
