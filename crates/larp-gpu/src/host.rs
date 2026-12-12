@@ -1935,11 +1935,11 @@ fn mips_batch() -> bool {
 }
 
 /// The line, in every build, of what the once-a-frame work that the switches
-/// `LARP_HEAP_PASS_LIGHT` and `LARP_TEX_AHEAD` change took since the last
-/// such line: the passes over the view heap's buffer views
+/// `LARP_HEAP_AHEAD`, `LARP_TEX_AHEAD` and `LARP_MIPS_BATCH` change took
+/// since the last such line: the passes over the view heap's buffer views
 /// (`crate::draw::State::heap_buffers`), and the mip handles' textures and
 /// copies (`crate::mips`). A whole run's frame rate moves more with the
-/// place and the hour than by either: this line says each on its own.
+/// place and the hour than by any of them: this line says each on its own.
 fn passes_line() {
     let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, Ordering::Relaxed);
     let [passes, pass_us, pass_most] = crate::draw::HEAP_PASS_SPENT.each_ref().map(take);
@@ -1948,15 +1948,26 @@ fn passes_line() {
     if passes + sends + ahead == 0 {
         return;
     }
+    let [waited, looking, looked, held, refreshed] = crate::draw::HEAP_PASS_PARTS.each_ref().map(take);
+    let [looks, look_us, slots, lists] = crate::draw::HEAP_AHEAD_SPENT.each_ref().map(take);
     let ms = |us: u64, n: u64| us as f64 / 1e3 / n.max(1) as f64;
+    let per = |total: u64| total as f64 / passes.max(1) as f64;
     tracing::info!(
         "since the last such line: {passes} passes over the heap's buffer views, {:.2} ms each, the longest {:.1} ms; mip \
          textures: {ahead} made ahead, {made} by the submitting thread ({left} times one was not taken ahead for the \
-         limits), their copies in {sends} submissions, {:.2} ms each, the longest {:.1} ms, at most {ops_most} operations",
+         limits), their copies in {sends} submissions, {:.2} ms each, the longest {:.1} ms, at most {ops_most} operations; \
+         of a pass: {:.2} ms waiting for the thread ahead, {:.2} ms looking at {:.0} slots, then {:.0} copies held at once \
+         and {:.0} asked one by one; ahead of them: {looks} looks, {:.2} ms each, {slots} slots, {lists} lists of copies",
         ms(pass_us, passes),
         ms(pass_most, 1),
         ms(send_us, sends),
         ms(send_most, 1),
+        ms(waited, passes),
+        ms(looking, passes),
+        per(looked),
+        per(held),
+        per(refreshed),
+        ms(look_us, looks),
     );
 }
 
@@ -3050,6 +3061,20 @@ impl Refreshes<'_> {
         };
         lately.store(copy, Ordering::Relaxed);
         first
+    }
+
+    /// Holds every copy of `held` until the list is reset, as [`Self::hold`]
+    /// of each does, with one count taken for all.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn hold_many(&mut self, held: &std::sync::Arc<crate::shadow::HeldMany>) {
+        self.deferred.held_many.push(held.clone());
+    }
+
+    /// `more` refreshes are about to be asked.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn reserve(&mut self, more: usize) {
+        self.deferred.refreshed.reserve(more);
+        self.deferred.copies.reserve(more);
     }
 
     /// [`HostList::note_open_use`] without its diagnostics: whether the use
@@ -4629,6 +4654,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Such copies held many at once ([`Refreshes::hold_many`]: the heap
+    /// pass's), some of which `copies_held` may have too.
+    held_many: Vec<std::sync::Arc<crate::shadow::HeldMany>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4708,6 +4736,7 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            held_many,
             held,
             refreshed,
             textures,
@@ -4736,6 +4765,7 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        held_many.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5442,6 +5472,9 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for many in &deferred.held_many {
+                    t.held.extend(many.keys());
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -12677,6 +12710,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_many.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13434,7 +13468,9 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let deferred = self.deferred();
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        deferred.copies_held.contains_key(&key) || deferred.held_many.iter().any(|many| many.keys().any(|k| k == key))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -13554,6 +13590,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_many.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
