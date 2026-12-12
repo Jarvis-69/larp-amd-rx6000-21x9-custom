@@ -891,6 +891,7 @@ pub unsafe fn applying(block: *mut u8) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
@@ -899,6 +900,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            own.push((o.def.key, o.number(was)));
+        }
         match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
             None => o.title = Some(was),
             Some(v) => {
@@ -932,7 +936,18 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("{}", title_values_line(&own));
     }
+}
+
+/// The line of the title's own value of every option at its first apply,
+/// `key=value` in the options' order, for a launcher to show as "the
+/// game's value". The separator is `", "`; a choice word may hold spaces
+/// ("ultra performance") but none holds the separator, so a reader splits
+/// on it.
+fn title_values_line(pairs: &[(&str, String)]) -> String {
+    let list: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("settings       the title's own values: {}", list.join(", "))
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1068,6 +1083,22 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line of the title's own values: `key=value`, in order, split on
+    /// `", "`.
+    #[test]
+    fn title_values_line_lists_every_pair_in_order() {
+        let pairs = [
+            ("taa", "high".to_owned()),
+            ("resolution", "2560x1440".to_owned()),
+            ("upscaler", "ultra performance".to_owned()),
+        ];
+        assert_eq!(
+            super::title_values_line(&pairs),
+            "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
+        );
+        assert!(super::title_values_line(&[]).ends_with("values: "));
+    }
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {

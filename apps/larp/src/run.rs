@@ -224,9 +224,16 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // Task-graph join wake (byte-verified retail build only; LARP_JOIN_WAKE=0 disables).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
+    crate::hooks::chunk_times(&hash, image.base());
+    crate::hooks::phase_queue_room(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // SysDependency job futex (byte-checked; LARP_JOB_FUTEX=0 disables).
+    crate::hooks::job_futex(image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());

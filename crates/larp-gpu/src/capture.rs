@@ -410,13 +410,18 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit colour); an HDR10
+/// frame's pixels are reported as PQ luminance instead of a PNG.
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    if f.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        report_hdr10(frame, buffer, f);
+        return;
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
@@ -436,6 +441,85 @@ pub(crate) fn save_read_back(
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
+    }
+}
+
+/// The luminance an HDR10 `code` (0..=1023) asks the display for, in nits.
+fn pq_nits(code: u32) -> f64 {
+    let encoded = f64::from(code) / 1023.0;
+    let p = encoded.powf(1.0 / 78.84375);
+    let numerator = (p - 0.8359375).max(0.0);
+    let denominator = (18.8515625 - 18.6875 * p).max(1e-6);
+    (numerator / denominator).powf(1.0 / 0.1593017578125) * 10000.0
+}
+
+/// Reports the luminance of the pixels being presented. The pixels are
+/// R10G10B10A2 PQ codes, so this distinguishes a dim frame from a frame
+/// with bright pixels reaching the display dimly. Samples every fourth
+/// pixel in each direction.
+fn report_hdr10(frame: u64, buffer: &ID3D12Resource, f: D3D12_SUBRESOURCE_FOOTPRINT) {
+    let nits: Vec<f64> = (0..=1023).map(pq_nits).collect();
+    let mut levels = [0u64; 1024];
+    let mut sampled = 0u64;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished before this is called, and each visited
+    // pixel stays within its mapped row.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        for y in (0..f.Height as usize).step_by(4) {
+            let row = std::slice::from_raw_parts(data.cast::<u8>().add(y * f.RowPitch as usize), f.RowPitch as usize);
+            for x in (0..f.Width as usize).step_by(4) {
+                let pixel = u32::from_le_bytes(row[x * 4..x * 4 + 4].try_into().unwrap());
+                let level = ((pixel & 1023).max((pixel >> 10) & 1023).max((pixel >> 20) & 1023)) as usize;
+                levels[level] += 1;
+                sampled += 1;
+            }
+        }
+        buffer.Unmap(0, None);
+    }
+    if sampled == 0 {
+        return;
+    }
+    let percentile = |part: f64| {
+        let wanted = (sampled as f64 * part) as u64;
+        let mut seen = 0;
+        let level = levels
+            .iter()
+            .position(|&count| {
+                seen += count;
+                seen >= wanted
+            })
+            .unwrap_or(1023);
+        nits[level]
+    };
+    tracing::info!(
+        frame,
+        width = f.Width,
+        height = f.Height,
+        sampled,
+        p50_nits = percentile(0.5),
+        p90_nits = percentile(0.9),
+        p99_nits = percentile(0.99),
+        max_nits = nits[levels.iter().rposition(|&count| count != 0).unwrap_or(0)],
+        "capture: the presented HDR10 frame's PQ luminance"
+    );
+}
+
+#[cfg(test)]
+mod hdr10_tests {
+    use super::pq_nits;
+
+    #[test]
+    fn pq_codes_read_back_as_luminance() {
+        assert_eq!(pq_nits(0), 0.0);
+        assert!((pq_nits(1023) - 10000.0).abs() < 1e-6);
+        let at_150 = (0..=1023)
+            .min_by(|&a, &b| (pq_nits(a) - 150.0).abs().total_cmp(&(pq_nits(b) - 150.0).abs()))
+            .unwrap();
+        assert!((555..=565).contains(&at_150), "150 nits is PQ code {at_150}, not about 560");
+        assert!(pq_nits(600) > pq_nits(500));
     }
 }
 

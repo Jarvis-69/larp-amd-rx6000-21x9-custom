@@ -1088,6 +1088,320 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     }
 }
 
+/// `cmd_chunk_new` as it was ([`chunk_new`]).
+static CHUNK_NEW: AtomicUsize = AtomicUsize::new(0);
+/// The title's spare chunk tokens (its address).
+static CHUNK_SPARE: AtomicUsize = AtomicUsize::new(0);
+
+/// Since the last line: new chunks, the ones that waited (over 20 us), the
+/// microseconds they waited, the longest wait, the fewest spare tokens seen.
+static CHUNKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static CHUNK_SPARE_LEAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
+/// When the last line was said (ms since the first call), and that first call.
+static CHUNK_SAID_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHUNK_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// In place of `cmd_chunk_new(context, a, b)` with `LARP_CHUNK_TIMES=1`: the
+/// function as it was, timed, and its result (the chunk: the decompiler
+/// shows the function as void, but its caller stores what it leaves in
+/// `rax`); every 5 s a line of what the recording
+/// contexts' chunk getting cost (a wait here is a recording thread with no
+/// budget left and no spare token: it stands until another job gives
+/// chunks back).
+extern "system" fn chunk_new(context: usize, a: usize, b: usize) -> usize {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize) -> usize = unsafe { std::mem::transmute(CHUNK_NEW.load(Ordering::Acquire)) };
+    let spare_at = CHUNK_SPARE.load(Ordering::Relaxed);
+    // SAFETY: the title's spare count (an i32 it changes atomically).
+    let spare = unsafe { (spare_at as *const i32).read_volatile() };
+    CHUNK_SPARE_LEAST.fetch_min(i64::from(spare), Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    let chunk = original(context, a, b);
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    CHUNKS[0].fetch_add(1, Ordering::Relaxed);
+    if us > 20 {
+        CHUNKS[1].fetch_add(1, Ordering::Relaxed);
+        CHUNKS[2].fetch_add(us, Ordering::Relaxed);
+        CHUNKS[3].fetch_max(us, Ordering::Relaxed);
+    }
+    let epoch = *CHUNK_EPOCH.get_or_init(std::time::Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    let said = CHUNK_SAID_MS.load(Ordering::Relaxed);
+    if now_ms >= said + 5000 && CHUNK_SAID_MS.compare_exchange(said, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let n: [u64; 4] = std::array::from_fn(|i| CHUNKS[i].swap(0, Ordering::Relaxed));
+        let least = CHUNK_SPARE_LEAST.swap(i64::MAX, Ordering::Relaxed);
+        let secs = (now_ms - said) as f64 / 1000.0;
+        tracing::info!(
+            "command-buffer chunks (LARP_CHUNK_TIMES), per second over {secs:.1} s: {:.0} new, {:.1} of them waited              (over 20 us; {:.2} ms waited a second in all, the longest {:.2} ms); spare tokens at least {least}",
+            n[0] as f64 / secs,
+            n[1] as f64 / secs,
+            n[2] as f64 / 1000.0 / secs,
+            n[3] as f64 / 1000.0
+        );
+    }
+    chunk
+}
+
+/// With `LARP_CHUNK_TIMES=1` (a measurement, off by default), detours the
+/// title's `cmd_chunk_new` in the image at `base` if it is a build we have it
+/// for ([`chunk_new`]). Call before the title runs.
+pub fn chunk_times(blake3_hex: &str, base: usize) {
+    if !std::env::var("LARP_CHUNK_TIMES").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.command_chunks) else {
+        tracing::warn!("hook: none for this build (command-buffer chunks): LARP_CHUNK_TIMES is not followed");
+        return;
+    };
+    CHUNK_SPARE.store(base + c.spare, Ordering::Relaxed);
+    let f = c.new_chunk;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, chunk_new as *const () as usize, &CHUNK_NEW) } {
+        Ok(()) => tracing::info!("hook: cmd_chunk_new at title+{:#x}: timed, a line every 5 s (LARP_CHUNK_TIMES)", f.rva),
+        Err(e) => tracing::warn!("hook: cmd_chunk_new at title+{:#x} not placed: {e}; LARP_CHUNK_TIMES is not followed", f.rva),
+    }
+}
+
+/// The title's ring of parallel render-phase jobs, for [`queue_room`].
+struct QueueRoom {
+    queued: usize,
+    lock_fn: extern "system" fn(usize),
+    unlock_fn: extern "system" fn(usize),
+    ring: usize,
+    taken: usize,
+    pushed: usize,
+    /// The spare command-buffer chunk tokens (0: not known for the build).
+    spare: usize,
+    /// `LARP_LIGHTING_FIRST` (on unless `0`).
+    lighting_first: bool,
+}
+
+/// The render phase of the frame's lighting (its number in a job's slot).
+const LIGHTING: u32 = 1;
+/// The fewest spare command-buffer chunk tokens with which lighting is
+/// moved to the head: a job past the fifth of its round starts with no
+/// chunk budget and lives on those tokens (a city frame never had fewer
+/// than 20; `LARP_CHUNK_TIMES`).
+const LIGHTING_FIRST_SPARE: i32 = 16;
+/// Lighting's slot as pushed this frame, and the ring index its push puts
+/// it at, until the next push moves it ([`lighting_first`]).
+static LIGHTING_SLOT: AtomicUsize = AtomicUsize::new(0);
+static LIGHTING_AT: AtomicUsize = AtomicUsize::new(0);
+/// Moves, and the ones left out: few spare tokens, already taken, at the head.
+static LIGHTING_MOVES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Unless `LARP_LIGHTING_FIRST=0`, at a push onto the ring (under its lock,
+/// before the push): the lighting job pushed last time, if no thread has
+/// taken it yet, changes places with the job at the ring's head, so the
+/// next recording thread to take one takes it; and a lighting job being
+/// pushed now is noted for the next push. The title pushes a frame's 80 or
+/// so parallel jobs within 0.1 ms, lighting the 74th, and the recording
+/// threads take them in that order: lighting (10 ms, the longest) started
+/// some 12.5 ms into the round and ended it, with the other threads idle
+/// (a city Tracy capture, 757 frames). Only lighting moves: handing out
+/// every longest phase first ran the heaviest jobs together, emptied the
+/// spare chunk tokens and deadlocked (the removed `LARP_PHASE_ORDER`).
+fn lighting_first(r: &QueueRoom, slot: usize) {
+    let pending = LIGHTING_SLOT.swap(0, Ordering::Relaxed);
+    if pending != 0 {
+        let at = LIGHTING_AT.load(Ordering::Relaxed);
+        // SAFETY: the title's ring, its take index and the spare count,
+        // under the ring's lock, which the caller holds.
+        unsafe {
+            let ring = r.ring as *mut usize;
+            let head = ((r.taken as *const i32).read_volatile() + 1) as usize & 127;
+            let spare = if r.spare != 0 { (r.spare as *const i32).read_volatile() } else { i32::MAX };
+            let outcome = if ring.add(at).read_volatile() != pending {
+                2
+            } else if at == head || ring.add(head).read_volatile() == 0 {
+                3
+            } else if spare < LIGHTING_FIRST_SPARE {
+                1
+            } else {
+                let first = ring.add(head).read_volatile();
+                ring.add(head).write_volatile(pending);
+                ring.add(at).write_volatile(first);
+                0
+            };
+            let n = LIGHTING_MOVES[outcome].fetch_add(1, Ordering::Relaxed) + 1;
+            if outcome == 0 && (n == 1 || n.is_power_of_two() && n >= 1024) {
+                tracing::info!(
+                    moved = n,
+                    few_tokens = LIGHTING_MOVES[1].load(Ordering::Relaxed),
+                    taken = LIGHTING_MOVES[2].load(Ordering::Relaxed),
+                    at_head = LIGHTING_MOVES[3].load(Ordering::Relaxed),
+                    "render phases: lighting taken first (LARP_LIGHTING_FIRST)"
+                );
+            }
+        }
+    }
+    // SAFETY: the slot the title set up for this push (its phase's number
+    // at +8), and the ring's push index, under its lock.
+    if slot != 0 && unsafe { ((slot + 8) as *const u32).read_unaligned() } == LIGHTING {
+        let at = (unsafe { (r.pushed as *const i32).read_volatile() } + 1) as usize & 127;
+        LIGHTING_AT.store(at, Ordering::Relaxed);
+        LIGHTING_SLOT.store(slot, Ordering::Relaxed);
+    }
+}
+
+static QUEUE_ROOM: std::sync::OnceLock<QueueRoom> = std::sync::OnceLock::new();
+
+/// The most entries the ring held at a push so far, the pushes that found it
+/// full, and the microseconds they waited in all.
+static QUEUE_PEAK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUEUE_FULL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The ring's capacity (the title's `cmp eax, 80h`).
+const QUEUE_SLOTS: i32 = 128;
+
+/// Called (through a stub, [`queue_room_stub`]) where the title has taken
+/// the ring's lock to push an entry and is about to check whether the ring
+/// is full, with the lock's address. Returns with the lock held and room
+/// for the entry: while the ring is full the lock is let go, the thread
+/// yields (then sleeps a millisecond at a time) and takes the lock again,
+/// so the recording threads can take entries. The title's own code went on
+/// without the entry: a dropped job was waited for for ever by the render
+/// thread, and its watchdog ended the process 30 s later (two loads of the
+/// city save, 2026-12-10). Also notes the most entries seen, said at 96,
+/// 112 and 120 of 128. `slot` is the job's slot where a phase's job is
+/// pushed (else 0): in a Tracy build, a zone "render job pushed" with the
+/// phase's number as its value, for when each phase enters the queue.
+extern "system" fn queue_room(lock: usize, slot: usize) {
+    if slot != 0 {
+        let zone = larp_tracy::zone!("render job pushed");
+        if zone.on() {
+            // SAFETY: the slot the title set up for this push (its phase's
+            // number at +8), alive for the frame.
+            zone.value(u64::from(unsafe { ((slot + 8) as *const u32).read_unaligned() }));
+        }
+    }
+    let Some(r) = QUEUE_ROOM.get() else { return };
+    if r.lighting_first {
+        lighting_first(r, slot);
+    }
+    // SAFETY: the title's count of queued entries, under its lock, which
+    // the caller holds whenever it is read here.
+    let queued = || unsafe { (r.queued as *const i32).read_volatile() };
+    let now = queued();
+    let was = QUEUE_PEAK.fetch_max(now, Ordering::Relaxed);
+    if now > was {
+        for mark in [96, 112, 120] {
+            if was < mark && now >= mark {
+                tracing::warn!(
+                    queued = now,
+                    "render phases: the title's job queue held {now} of its {QUEUE_SLOTS} entries at a push (a full one \
+                     drops the entry; larp waits for room instead)"
+                );
+            }
+        }
+    }
+    if now < QUEUE_SLOTS {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut turns = 0u32;
+    while queued() >= QUEUE_SLOTS {
+        (r.unlock_fn)(lock);
+        if turns < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (r.lock_fn)(lock);
+        turns += 1;
+    }
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let n = QUEUE_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = QUEUE_FULL_US.fetch_add(us, Ordering::Relaxed) + us;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            waited_us = us,
+            all_ms = total / 1000,
+            "render phases: the title's job queue was full ({QUEUE_SLOTS}); the push waited for room instead of \
+             dropping the entry (which hung the title's render thread)"
+        );
+    }
+}
+
+/// The stub a full check's site calls (`larp_loader::call_stub`): the lock
+/// in `rcx` from the register that holds it there, [`queue_room`] called
+/// with the stack aligned and its home space, every register the title
+/// keeps across a call kept; the title's code then pushes as when the ring
+/// was not full (it loads what it needs again: the count and index from
+/// memory, after the call to the lock that came before).
+fn queue_room_stub(lock_in_rdi: bool, slot_in_r14: bool) -> Vec<u8> {
+    let mut s = Vec::with_capacity(32);
+    // sub rsp, 28h (the call to the stub left rsp 8 off 16).
+    s.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    // mov rcx, rdi | mov rcx, rbx
+    s.extend_from_slice(if lock_in_rdi { &[0x48, 0x89, 0xF9] } else { &[0x48, 0x89, 0xD9] });
+    // mov rdx, r14 | xor edx, edx
+    s.extend_from_slice(if slot_in_r14 { &[0x4C, 0x89, 0xF2] } else { &[0x31, 0xD2] });
+    // mov rax, queue_room; call rax
+    s.extend_from_slice(&[0x48, 0xB8]);
+    s.extend_from_slice(&(queue_room as *const () as u64).to_le_bytes());
+    s.extend_from_slice(&[0xFF, 0xD0]);
+    // add rsp, 28h; ret
+    s.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    s
+}
+
+/// Where the title pushes onto its ring of parallel render-phase jobs, the
+/// check for a full ring calls [`queue_room`] instead (on unless
+/// `LARP_PHASE_QUEUE_WAIT=0`). Call before the title runs.
+pub fn phase_queue_room(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_PHASE_QUEUE_WAIT").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("render phases: a full job queue drops the entry, as the title does (LARP_PHASE_QUEUE_WAIT=0)");
+        return;
+    }
+    let Some(j) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.phase_jobs) else {
+        return;
+    };
+    // SAFETY: the title's functions at those offsets of this exact image
+    // (its hash): `lock(&lock)` and `unlock(&lock)`.
+    let (lock_fn, unlock_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.lock_fn),
+            std::mem::transmute::<usize, extern "system" fn(usize)>(base + j.unlock_fn),
+        )
+    };
+    let spare = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.command_chunks).map_or(0, |c| base + c.spare);
+    let lighting_first = !std::env::var("LARP_LIGHTING_FIRST").is_ok_and(|v| v.trim() == "0");
+    tracing::info!(
+        on = lighting_first,
+        "render phases: the frame's lighting job is taken first (LARP_LIGHTING_FIRST=0: the title's order)"
+    );
+    let _ = QUEUE_ROOM.set(QueueRoom {
+        queued: base + j.queued,
+        lock_fn,
+        unlock_fn,
+        ring: base + j.ring,
+        taken: base + j.taken,
+        pushed: base + j.pushed,
+        spare,
+        lighting_first,
+    });
+    let mut placed = 0;
+    for site in j.full_checks {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; the bytes are whole instructions entered only at their
+        // first, compared before anything is written; no title code runs yet.
+        match unsafe { larp_loader::call_stub(base + site.rva, site.old, &queue_room_stub(site.lock_in_rdi, site.slot_in_r14)) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("hook: the render job queue's full check at title+{:#x} not placed: {e}", site.rva),
+        }
+    }
+    tracing::info!(
+        placed,
+        of = j.full_checks.len(),
+        "render phases: a push onto the title's full job queue ({QUEUE_SLOTS} entries) waits for room instead of \
+         dropping the entry (LARP_PHASE_QUEUE_WAIT=0: as the title does)"
+    );
+}
+
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
@@ -2746,4 +3060,137 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
     }
+}
+
+// ---- LarpCeption port: SysDependency futex ----
+
+static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const std::ffi::c_void,
+        compare_address: *const std::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_JOB_FUTEX").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
+/// user-space `WakeByAddressSingle` on `[slot + 0x10]` (zero ring-0 syscall
+/// when a worker is spinning or waking).
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !job_futex_enabled() || pool == 0 {
+        let orig: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        orig(pool, count);
+        return;
+    }
+    // SAFETY: `pool` is the engine's `SysDependency` worker pool struct.
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            count -= awake.load(Ordering::Acquire) as i32;
+        }
+        if count <= 0 {
+            return;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
+/// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    if !job_futex_enabled() {
+        let base = SYSDEP_BASE.load(Ordering::Relaxed);
+        unsafe {
+            let ev = ((slot + 0x18) as *const usize).read();
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
+            wait_fn(ev);
+        }
+        return;
+    }
+    unsafe {
+        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
+        for _ in 0..16 {
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let zero: u32 = 0;
+        let _ = WaitOnAddress(
+            (awake as *const std::sync::atomic::AtomicU32).cast(),
+            (&zero as *const u32).cast(),
+            4,
+            50,
+        );
+    }
+}
+
+/// LarpCeption port: `LARP_JOB_FUTEX` (default on; `0` off). The title's
+/// `SysDependency` worker wake and sleep in user space (`WakeByAddressSingle` /
+/// `WaitOnAddress`) instead of events. Both places are byte-checked first.
+pub fn job_futex(base: usize) {
+    SYSDEP_BASE.store(base, Ordering::Release);
+    const WAKE_ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
+    ];
+    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    unsafe {
+        if let Err(e) = larp_loader::detour(
+            base + 0x4DA_4240,
+            WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!("SysDependency futex: wake detour not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_stub(base + 0x221_C3B9, WAIT_OLD, &stub) {
+            tracing::warn!("SysDependency futex: wait stub not placed: {e}");
+            return;
+        }
+    }
+    tracing::info!("SysDependency futex: installed (enabled={})", job_futex_enabled());
 }

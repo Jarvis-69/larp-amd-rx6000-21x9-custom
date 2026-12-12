@@ -5,7 +5,7 @@
 # The game's folder is read from game-dir.txt (configure.cmd writes it), the frame-rate cap and the
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
-# each launch).
+# each launch; the one before is kept as logs\play-<date and time it ended>.log).
 param([switch]$Intro, [switch]$SeriesS)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off'; virtual_hud = 'off'; upscaler_scale = 'default'; card_times = 'off'; anisotropy = 'default'; defer_lists = 'off'; coalesce_sends = 'on'; skip_untouched_lists = 'on'; copies_on_graphics = 'on'; xefg_queue = 'compute'; keep_compression = 'on'; scoped_twin_barriers = 'on'; direct_constants = 'on'; rt_fast_trace = 'on'; window_cull_order = 'on'; exp_copy_pool = 'on'; fast_legacy_mul = 'off'; hdr = 'off'; hdr_paper_white = 'default'; amd_wave32_cs = 'on'; kills_go_on = 'on' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off'; virtual_hud = 'off'; upscaler_scale = 'default'; card_times = 'off'; anisotropy = 'default'; defer_lists = 'off'; coalesce_sends = 'on'; skip_untouched_lists = 'on'; copies_on_graphics = 'on'; xefg_queue = 'compute'; keep_compression = 'on'; scoped_twin_barriers = 'on'; direct_constants = 'on'; rt_fast_trace = 'on'; window_cull_order = 'on'; exp_copy_pool = 'on'; fast_legacy_mul = 'off'; hdr = 'off'; hdr_paper_white = 'default'; amd_wave32_cs = 'on'; kills_go_on = 'on'; join_wake = 'on'; job_futex = 'on'; opt_hoist = 'off'; opt_guarded = 'off'; native_half_ops = 'off'; lighting_first = 'on'; heap_ahead = 'on'; mips_batch = 'on'; tex_ahead = 'on'; apu_ahead = 'on'; dsp_fft = 'on' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -157,7 +157,34 @@ if ($opt['defer_lists'] -notin 'off', 'on', 'auto') {
 # larpcity#5508), and the pixel shaders larp-amd keeps from the first kill form (the AMD driver removed the device
 # there) keep their quad partners past a kill (LARP_KILLS_GO_ON, larpcity#3535: no stepped outlines on alpha-tested
 # edges). Both part of the shader translation; on by default, off is the way back.
-foreach ($key in 'coalesce_sends', 'skip_untouched_lists', 'copies_on_graphics', 'keep_compression', 'scoped_twin_barriers', 'direct_constants', 'rt_fast_trace', 'window_cull_order', 'exp_copy_pool', 'fast_legacy_mul', 'amd_wave32_cs', 'kills_go_on') {
+# perso (test 20): the title's job workers woken when its main thread joins an unfinished task graph
+# (LARP_JOIN_WAKE, vodka#512 from LarpCeption; report measures without waking) and its SysDependency workers
+# woken and put to sleep through WaitOnAddress instead of events (LARP_JOB_FUTEX, vodka#513). Both byte-checked
+# on this build only; on by default (as larp has them), off is the way back. Two opt-in passes of the shader
+# optimizer: uniform heap handles made once above the branches and loops that use them (opt_hoist, larpcity#5949)
+# and selects and and-guards simplified with the facts that guard their reads (opt_guarded, larpcity#5974);
+# LARP_SHADER_OPT bits 1024 and 4096 over the default 767. Native 16-bit float math in the translated shaders
+# (native_half_ops, LARP_NATIVE_HALF_OPS, larp-amd: as larpcity#5971 asks for). The last three are part of the
+# shader translation (a change rebuilds the cache once); off by default, as upstream.
+# perso (test 21): the frame's lighting render phase (the longest, pushed 74th of ~80) is taken first by the
+# recording threads (LARP_LIGHTING_FIRST, Edynu/larp-amd-rdna 790d789b: 45 -> 52 fps on a 5900X + 6900 XT where
+# the city is processor-bound). Only the order in which the threads take the jobs changes: the command lists
+# are still submitted in the title's order. With it, a push onto the title's full job queue waits for room
+# instead of dropping the entry (LARP_PHASE_QUEUE_WAIT, always on). Byte-checked on this build only; on by
+# default (as Edynu has it), off is the way back.
+# perso (tests 24 and 25): changes that take work off the processor; the picture and the shader translation do not change.
+# The slots the once-a-frame pass over the buffer views shaders pick by index looks at are looked at by a thread of
+# larp's all along the frame, the pass finds only the last few (LARP_HEAP_AHEAD, ours after Edynu a6bc169d; test 25; it
+# takes the place of test 24's heap_pass_light, whose lighter pass is now the only one); the streamed textures' copies of
+# a submission are made as one batch (LARP_MIPS_BATCH, larpcity#4404 and #5399; test 25); a streamed texture is made from
+# the moment its change opens, with up to 4096 ahead instead of 256 (LARP_TEX_AHEAD, missionaryj 18138c9b over
+# larpcity#3092, here since test 3); the title's audio decoder commands run on a thread of larp's (LARP_APU_AHEAD, Edynu
+# 22d6eebf after bandaid); the reverb of speakers in the world uses a 1024-point real FFT (LARP_DSP_FFT, larpcity#1824).
+# All on by default; off is the way back.
+if ($opt['join_wake'] -notin 'on', 'off', 'report') {
+    throw "${ini}: join_wake is on, off or report, not $($opt['join_wake'])"
+}
+foreach ($key in 'coalesce_sends', 'skip_untouched_lists', 'copies_on_graphics', 'keep_compression', 'scoped_twin_barriers', 'direct_constants', 'rt_fast_trace', 'window_cull_order', 'exp_copy_pool', 'fast_legacy_mul', 'amd_wave32_cs', 'kills_go_on', 'job_futex', 'opt_hoist', 'opt_guarded', 'native_half_ops', 'lighting_first', 'heap_ahead', 'mips_batch', 'tex_ahead', 'apu_ahead', 'dsp_fft') {
     if ($opt[$key] -notin 'on', 'off') {
         throw "${ini}: $key is on or off, not $($opt[$key])"
     }
@@ -259,12 +286,42 @@ if ($opt['amd_wave32_cs'] -eq 'off') { $env:LARP_AMD_WAVE32_CS = '0' }
 if ($opt['kills_go_on'] -eq 'off') { $env:LARP_KILLS_GO_ON = '0' }
 if ($opt['hdr'] -eq 'on') { $env:LARP_HDR = '1' }
 if ($opt['hdr_paper_white'] -ne 'default') { $env:LARP_HDR_PAPER_WHITE = $opt['hdr_paper_white'] }
+if ($opt['join_wake'] -eq 'off') { $env:LARP_JOIN_WAKE = '0' } elseif ($opt['join_wake'] -eq 'report') { $env:LARP_JOIN_WAKE = 'report' }
+if ($opt['job_futex'] -eq 'off') { $env:LARP_JOB_FUTEX = '0' }
+$shaderOpt = 767 + $(if ($opt['opt_hoist'] -eq 'on') { 1024 } else { 0 }) + $(if ($opt['opt_guarded'] -eq 'on') { 4096 } else { 0 })
+if ($shaderOpt -ne 767) { $env:LARP_SHADER_OPT = "$shaderOpt" }
+if ($opt['native_half_ops'] -eq 'on') { $env:LARP_NATIVE_HALF_OPS = '1' }
+if ($opt['lighting_first'] -eq 'off') { $env:LARP_LIGHTING_FIRST = '0' }
+if ($opt['heap_ahead'] -eq 'off') { $env:LARP_HEAP_AHEAD = '0' }
+if ($opt['mips_batch'] -eq 'off') { $env:LARP_MIPS_BATCH = '0' }
+if ($opt['tex_ahead'] -eq 'off') { $env:LARP_TEX_AHEAD = '0' }
+if ($opt['apu_ahead'] -eq 'off') { $env:LARP_APU_AHEAD = '0' }
+if ($opt['dsp_fft'] -eq 'off') { $env:LARP_DSP_FFT = '0' }
 # No replacement shaders: an empty folder of them (LARP_SHADER_REPLACE names a folder; '0' was read as one and larp quit).
 if ($opt['shader_replace'] -eq 'off') { $none = Join-Path $bin 'shader-replace-none'; New-Item -ItemType Directory -Force $none | Out-Null; $env:LARP_SHADER_REPLACE = $none }
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'
+
+# perso (test 24): play.log and system.log are written anew below. Those of the launch before are kept first, together, as
+# logs\play-<date and time it ended>.log: system.log's lines (that session's options), then the log. Nothing is deleted,
+# and a copy that cannot be made never stops the game from starting.
+try {
+    $last = Get-Item -LiteralPath $log -ErrorAction Stop
+    $kept = Join-Path $logs ('play-{0:yyyy-MM-dd_HH-mm-ss}.log' -f $last.LastWriteTime)
+    if ($last.Length -gt 0 -and -not (Test-Path -LiteralPath $kept)) {
+        $to = [IO.File]::Create("$kept.part")
+        try {
+            foreach ($part in (Join-Path $logs 'system.log'), $log, "$log.err") {
+                if (-not (Test-Path -LiteralPath $part)) { continue }
+                $from = [IO.File]::Open($part, 'Open', 'Read', 'ReadWrite')
+                try { $from.CopyTo($to) } finally { $from.Dispose() }
+            }
+        } finally { $to.Dispose() }
+        Move-Item -LiteralPath "$kept.part" -Destination $kept
+    }
+} catch { }
 
 # logs\system.log: the hardware and Windows of this PC, for bug reports (no user or machine names).
 try {

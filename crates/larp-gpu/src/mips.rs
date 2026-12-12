@@ -588,6 +588,12 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    if !found
+        && from_opening()
+        && let Some(hosted) = &hosted
+    {
+        made_ahead(hosted);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -1150,23 +1156,50 @@ pub fn landed(into: Destination, ok: bool) {
 /// wait on the allocator's lock (`crate::texheap`) about five times as
 /// long as one alone.
 ///
-/// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
-/// wait for their drain once made early; past that, and if there is no
-/// thread, it is left to the drain. One not made yet when the drain needs
-/// it is made (or waited for) there, as before. A making early that the
-/// host has no memory for is not kept: the drain tries again.
+/// Each is given once, where its change opens ([`from_opening`]) or, if it
+/// was not taken there, once its bytes are in upload memory; and at most
+/// [`early_limits`] wait to be made, or wait for their drain once made
+/// early; past that, and if there is no thread, it is left to the drain.
+/// One not made yet when the drain needs it is made (or waited for) there,
+/// as before. A making early that the host has no memory for is not kept:
+/// the drain tries again.
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", limits().0 as usize, make_early));
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        EARLY_SAID[1].fetch_add(1, Relaxed);
         hosted.not_given_early();
     }
 }
+
+/// `LARP_TEX_AHEAD`: whether a change's texture is given to be made early
+/// from the change's opening on, before its levels' bytes are read (where
+/// missionaryj's lisan-al-gaib 18138c9b starts it), so that a change that
+/// brings no bytes (a drop) has its texture made early too, and whether
+/// many more may wait for their drain ([`early_limits`]). On by default;
+/// `0`/`off`: given once its bytes are in upload memory, with the limits
+/// of before: to compare the two.
+fn from_opening() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TEX_AHEAD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "mip changes: their textures made ahead from the change's opening on (LARP_TEX_AHEAD)");
+        on
+    })
+}
+
+/// Textures made early since the report line last took them, and the times
+/// one was not (no room in the queue or within [`early_limits`]: it is
+/// offered again once its bytes are in, then left to the drain), in every
+/// build (`crate::host`'s `passes_line`).
+pub(crate) static EARLY_SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Makes the texture of one given to [`made_ahead`], on its thread.
 fn make_early(hosted: Arc<Hosted>) {
@@ -1182,16 +1215,19 @@ fn make_early(hosted: Arc<Hosted>) {
     // or its size is not known: the drain makes this one, as it would
     // with none made early. Only this thread adds to them: what it lets
     // in stays within both.)
-    let room = hosted
-        .bytes_estimate()
-        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+    let (most, bytes_most) = limits();
+    let room = hosted.bytes_estimate().is_some_and(|bytes| crate::texevents::early_has_room(bytes, most, bytes_most));
     if !room {
-        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        let full = crate::texevents::early_undrained().count >= most;
         add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
+        EARLY_SAID[1].fetch_add(1, Relaxed);
         hosted.not_given_early();
         return;
     }
     let made = hosted.make_early();
+    if made == MadeEarly::Made {
+        EARLY_SAID[0].fetch_add(1, Relaxed);
+    }
     add(
         match made {
             MadeEarly::Made => EARLY_MADE,
@@ -1209,11 +1245,43 @@ fn make_early(hosted: Arc<Hosted>) {
 /// about 56 a frame.
 const EARLY_MOST: u64 = 256;
 
+/// The same from the change's opening on ([`from_opening`]): the textures
+/// wait for their reads as well as for their drain, and the view's moving
+/// or narrowing opens thousands of changes at once (one submission of a
+/// drive had 3,940 of them, as missionaryj measured). With [`EARLY_MOST`]
+/// a scene's cut left 447 of 703 to the submitting thread, with under 1 MB
+/// made early (RodriMora, LarpCity #3092): the bytes are the limit that
+/// matters, the count only keeps the queue's length.
+const EARLY_MOST_OPENING: u64 = 4096;
+
 /// Bytes of textures made early and waiting for their drain, at most
 /// ([`made_ahead`]): what making early may put on the card ahead of the
 /// drain, whatever their sizes (the count above alone would let 256 large
 /// ones through). Under 1% of a card of 8 GB.
 const EARLY_BYTES_MOST: u64 = 64 << 20;
+
+/// The most textures, and bytes of them, that may be made early and wait
+/// for their drain: with `opening` ([`from_opening`]) up to
+/// [`EARLY_MOST_OPENING`], and a sixty-fourth of the card's `target`
+/// (`crate::cardmem`), 64 MiB to 256 MiB: about 100 MiB on a card of 8 GB,
+/// 220 MiB on one of 16 GB. Without figures, or not from the opening, as
+/// before.
+fn early_limits(opening: bool, target: Option<u64>) -> (u64, u64) {
+    if !opening {
+        return (EARLY_MOST, EARLY_BYTES_MOST);
+    }
+    (EARLY_MOST_OPENING, target.map_or(EARLY_BYTES_MOST, |t| (t / 64).clamp(EARLY_BYTES_MOST, 4 * EARLY_BYTES_MOST)))
+}
+
+/// [`early_limits`] for the run, by the first figures asked for.
+fn limits() -> (u64, u64) {
+    static LIMITS: OnceLock<(u64, u64)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let (most, bytes) = early_limits(from_opening(), crate::cardmem::figures().map(|f| f.target()));
+        tracing::info!(most, mb = bytes >> 20, "mip changes: textures made ahead and waiting for their copies, at most");
+        (most, bytes)
+    })
+}
 
 /// What [`Ahead::give`] did with a thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1930,8 +1998,24 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod ahead_tests {
-    use super::{Ahead, Given};
+    use super::{Ahead, EARLY_BYTES_MOST, EARLY_MOST, EARLY_MOST_OPENING, Given, early_limits};
     use std::sync::{Arc, Mutex, mpsc};
+
+    /// `LARP_TEX_AHEAD=0` keeps the limits of before whatever the card;
+    /// from the opening, the bytes go by the card and stay within four
+    /// times those of before.
+    #[test]
+    fn what_may_be_made_early_goes_by_the_card_only_from_the_opening() {
+        let before = (EARLY_MOST, EARLY_BYTES_MOST);
+        for target in [None, Some(0), Some(6 << 30), Some(14 << 30), Some(u64::MAX)] {
+            assert_eq!(early_limits(false, target), before);
+        }
+        assert_eq!(early_limits(true, None), (EARLY_MOST_OPENING, EARLY_BYTES_MOST));
+        assert_eq!(early_limits(true, Some(1 << 30)), (EARLY_MOST_OPENING, 64 << 20));
+        assert_eq!(early_limits(true, Some(7 << 30)), (EARLY_MOST_OPENING, 112 << 20));
+        assert_eq!(early_limits(true, Some(14 << 30)), (EARLY_MOST_OPENING, 224 << 20));
+        assert_eq!(early_limits(true, Some(u64::MAX)), (EARLY_MOST_OPENING, 256 << 20));
+    }
 
     /// What threads give is done on the one thread, each giver's in the
     /// order it gave them, none lost: the storage threads hand the mip
@@ -3117,9 +3201,10 @@ pub(crate) fn line(frames: f64) {
         let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
         if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
             let u = crate::texevents::early_undrained();
+            let (most, bytes_most) = limits();
             tracing::debug!(
                 "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
-                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {most} made early waiting \
                  for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
                  early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
                  made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
@@ -3128,7 +3213,7 @@ pub(crate) fn line(frames: f64) {
                 c[EARLY_ALREADY],
                 c[EARLY_UNHELD],
                 c[EARLY_HELD_BACK],
-                EARLY_BYTES_MOST >> 20,
+                bytes_most >> 20,
                 c[EARLY_HELD_BYTES],
                 c[EARLY_FULL],
                 c[EARLY_NO_THREAD],
