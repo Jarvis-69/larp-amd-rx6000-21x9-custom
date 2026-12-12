@@ -510,10 +510,33 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+/// A ten-bit SDR panel colour as the PQ code of `paper_white` nits: the
+/// conversion `planes` gives the title's SDR interface plane over HDR10, so
+/// the layer's panels and the title's HUD stand at one brightness.
+fn hdr10(r: u8, g: u8, b: u8, paper_white: f32) -> u32 {
+    let lin = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+    let (r, g, b) = (lin(r), lin(g), lin(b));
+    // BT.709 to BT.2020, as in the `planes` shader.
+    let c = [
+        0.6274039 * r + 0.3292830 * g + 0.0433131 * b,
+        0.0690973 * r + 0.9195404 * g + 0.0113623 * b,
+        0.0163914 * r + 0.0880133 * g + 0.8955953 * b,
+    ];
+    let pq = |nits: f32| {
+        let y = (nits / 10000.0).clamp(0.0, 1.0);
+        let p = y.powf(0.1593017578125);
+        ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    };
+    let ten = |v: f32| (pq(v * paper_white) * 1023.0).round() as u32;
+    ten(c[0]) | ten(c[1]) << 10 | ten(c[2]) << 20 | 3 << 30
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// made linear for the float one. A ten-bit format on an HDR10 output is
+/// PQ: the panel's SDR colours are put at paper white, as the interface
+/// plane over the title's HDR picture is (`planes`).
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
@@ -527,6 +550,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let hdr = crate::hdr::hdr_active();
+    let paper_white = crate::hdr::paper_white();
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -544,8 +569,12 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                        let v = if hdr {
+                            hdr10(r, g, b, paper_white)
+                        } else {
+                            let ten = |v: u8| u32::from(v) * 1023 / 255;
+                            ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30
+                        };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -555,6 +584,32 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hdr10;
+
+    fn code(r: u8, g: u8, b: u8, paper_white: f32) -> [u32; 3] {
+        let v = hdr10(r, g, b, paper_white);
+        [v & 1023, (v >> 10) & 1023, (v >> 20) & 1023]
+    }
+
+    #[test]
+    fn a_ten_bit_hdr_panel_is_pq_at_paper_white_not_a_raw_ten_bit_code() {
+        // White at 150 nits is a little over half the PQ code; a raw copy
+        // would be 1023, which PQ reads as ten thousand nits.
+        let white = code(255, 255, 255, 150.0);
+        assert!(white.iter().all(|&c| (555..=565).contains(&c)), "{white:?}");
+        assert_eq!(code(0, 0, 0, 150.0), [0, 0, 0]);
+        let background = code(16, 18, 24, 150.0);
+        assert!(background.iter().all(|&c| c < 200), "{background:?}");
+    }
+
+    #[test]
+    fn a_higher_paper_white_is_a_higher_pq_code() {
+        assert!(code(128, 128, 128, 300.0)[0] > code(128, 128, 128, 150.0)[0]);
     }
 }
 

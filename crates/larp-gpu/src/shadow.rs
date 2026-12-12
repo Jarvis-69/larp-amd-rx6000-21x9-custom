@@ -1878,6 +1878,56 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// A host copy and the title addresses `[from, to)` asked of it.
+pub(crate) type CopySpan = (Arc<Shadow>, u64, u64);
+
+/// Copies whose card buffer is the layer's ([`Shadow::only_held`]), for
+/// lists to hold all at once ([`Shadow::hold_many`]).
+pub(crate) struct HeldMany {
+    copies: Box<[CopySpan]>,
+    /// The buffer objects they are the copies of, each once.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    objects: Box<[Arc<crate::bufobj::Object>]>,
+}
+
+impl HeldMany {
+    /// Of `copies`, each the layer's ([`Shadow::only_held`]).
+    pub(crate) fn new(copies: Vec<CopySpan>) -> Arc<Self> {
+        debug_assert!(copies.iter().all(|c| c.0.owned));
+        let mut objects: Vec<_> = copies.iter().filter_map(|c| c.0.uploaded.clone()).collect();
+        objects.sort_unstable_by_key(Arc::as_ptr);
+        objects.dedup_by_key(|o| Arc::as_ptr(o));
+        Arc::new(HeldMany { copies: copies.into(), objects: objects.into() })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.copies.len()
+    }
+
+    /// The copies' addresses, as `HostList::hold_copy` keys them.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.copies.iter().map(|c| Arc::as_ptr(&c.0) as usize)
+    }
+}
+
+/// How many copies ahead of the one at hand [`soon`] is asked for.
+#[cfg(not(feature = "diagnostics"))]
+const NEAR: usize = 8;
+
+/// The memory at `at` is read soon: the processor may bring it in. Nothing
+/// is read by this, wherever it points.
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn soon(at: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a hint: it never faults.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -1914,7 +1964,9 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+
     /// The copy's own number (see the field).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1971,6 +2023,77 @@ impl Shadow {
         }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
+    }
+
+    /// [`Shadow::refresh`] of each copy of `spans` over its `[from, to)`,
+    /// but those at an address of `but` (in order), `ask` given the bytes
+    /// asked, with the list's deferred work locked once for all of them
+    /// (`HostList::refreshes`): the heap pass of `crate::draw`, some 6,400
+    /// copies a frame. A diagnostics build asks one by one, for what
+    /// [`Shadow::owned_use`] notes there.
+    pub(crate) fn refresh_many(list: &HostList, spans: &[CopySpan], but: &[usize], ask: impl Fn(u64) -> crate::askwhy::Ask) {
+        let left_out = |shadow: &Arc<Self>| !but.is_empty() && but.binary_search(&(Arc::as_ptr(shadow) as usize)).is_ok();
+        #[cfg(feature = "diagnostics")]
+        for (shadow, from, to) in spans.iter().filter(|s| !left_out(&s.0)) {
+            shadow.refresh(list, *from, to - from, ask(to - from));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if !spans.is_empty() {
+            let mut refreshes = list.refreshes();
+            refreshes.reserve(spans.len());
+            for (n, (shadow, from, to)) in spans.iter().enumerate() {
+                // Each copy is in memory of its own, seldom in this
+                // processor's caches: brought in ahead.
+                if let Some((next, ..)) = spans.get(n + NEAR) {
+                    // (Its count, which the list's hold of it adds to, lies
+                    // in front of it.)
+                    soon(Arc::as_ptr(next).cast::<u8>().wrapping_sub(16));
+                    soon((&raw const next.start).cast());
+                }
+                if left_out(shadow) {
+                    continue;
+                }
+                // As `owned_use`: held, and a buffer object's use under an
+                // open write lock noted.
+                if shadow.owned {
+                    refreshes.hold(shadow);
+                    if let Some(object) = &shadow.uploaded
+                        && object.lock_open()
+                    {
+                        refreshes.open_use(object);
+                    }
+                    continue;
+                }
+                let len = (to - from).min(shadow.start + shadow.len - from);
+                refreshes.refresh(shadow, *from as usize, len as usize, ask(to - from));
+            }
+        }
+    }
+
+    /// [`Shadow::refresh`] of each copy of `held` over its span, all of them
+    /// copies whose card buffer is the layer's: the list holds them all at
+    /// once, and notes its use of the buffer objects of theirs whose write
+    /// lock is open, as [`Shadow::owned_use`] does copy by copy (and a
+    /// diagnostics build here).
+    pub(crate) fn hold_many(list: &HostList, held: &Arc<HeldMany>, ask: impl Fn(u64) -> crate::askwhy::Ask) {
+        #[cfg(feature = "diagnostics")]
+        for (shadow, from, to) in &held.copies {
+            shadow.refresh(list, *from, to - from, ask(to - from));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if held.len() != 0 {
+            let _ = ask;
+            let mut refreshes = list.refreshes();
+            refreshes.hold_many(held);
+            for (n, object) in held.objects.iter().enumerate() {
+                if let Some(next) = held.objects.get(n + NEAR) {
+                    soon(Arc::as_ptr(next).cast());
+                }
+                if object.lock_open() {
+                    refreshes.open_use(object);
+                }
+            }
+        }
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -2119,6 +2242,13 @@ impl Shadow {
         shadow.owned = true;
         shadow.pieces = true;
         shadow
+    }
+
+    /// A copy over `[start, start + len)` that shows `buffer`, the layer's
+    /// ([`Shadow::only_held`]) or not.
+    #[cfg(test)]
+    pub(crate) fn for_test(buffer: ID3D12Resource, start: u64, len: u64, owned: bool) -> Arc<Shadow> {
+        Arc::new(if owned { Shadow::pieces(buffer, start, len) } else { Shadow::new(buffer, std::ptr::null_mut(), 0, start, len) })
     }
 
     /// Whether this is a buffer of pieces (`crate::pieces`).

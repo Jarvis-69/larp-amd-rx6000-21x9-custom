@@ -839,6 +839,74 @@ pub struct RenderPhases {
     pub names: &'static [(u32, &'static str)],
 }
 
+/// The queue by which the title's render thread hands the parallel render
+/// phases of a frame to its recording threads (`frame_run_render_phases`):
+/// for each such phase a job in a slot of its own (the slot's command list
+/// is submitted in the order of the slots), its pointer put in a ring of
+/// 128 under a lock, and a recording thread woken, which takes the ring's
+/// oldest pointer and runs the job (`apps/larp` `hooks.rs`,
+/// `LARP_PHASE_ORDER`). A phase the render thread runs itself first waits
+/// for every job handed out before it.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseJobs {
+    /// `frame_subrender_run_job(job, context, compute_context)`: a recording
+    /// thread runs a job it took, into its own contexts, and leaves the
+    /// command list in the job's slot.
+    pub run: Function,
+    /// The ring's lock, and the title's functions that take it and let it
+    /// go (`lock(&lock)`, a counting lock with a semaphore).
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// The ring of 128 job pointers (a null one ends a thread's turn), the
+    /// index of the last one taken and the number queued, both i32.
+    pub ring: usize,
+    pub taken: usize,
+    pub queued: usize,
+    /// The index of the last entry pushed (i32; the next goes one past it).
+    pub pushed: usize,
+    /// The offset in a job of its phase's number (32 bits).
+    pub id: usize,
+    /// Where the title pushes onto the ring after taking its lock: `mov eax,
+    /// [queued]`, `cmp eax, 80h`, `jz <full>` (17 bytes). At a full ring the
+    /// title lets the lock go and goes on without the entry: a job dropped
+    /// so is waited for for ever by the render thread, a null one leaves a
+    /// recording thread that never ends its turn.
+    pub full_checks: &'static [QueueFullCheck],
+}
+
+/// Where a recording context gets a new chunk of command-buffer memory
+/// (`cmd_chunk_new(context, ...)`, called when the current chunk is full).
+/// A context may hold as many chunks as its budget word allows (`[context
+/// + 0x12198]`: limit in bits 0-7, in use in bits 8-15); past it the
+/// function takes a token from the spare count and waits on the budget word
+/// while there is none. The budget a parallel phase's job starts with comes
+/// from a table of five (rva 0x9C3_D7F0), by the job's place in its round
+/// and the jobs in flight: made for the five recording threads the title
+/// has, so with more threads the jobs past the fifth start with none.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandChunks {
+    /// `cmd_chunk_new`: `push r15`, `push r14`, `push rsi`; `push rdi`,
+    /// `push rbp`, `push rbx`, `sub rsp, 58h` follow.
+    pub new_chunk: Function,
+    /// The spare tokens (i32).
+    pub spare: usize,
+}
+
+/// One of [`PhaseJobs::full_checks`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFullCheck {
+    /// Its offset in the image.
+    pub rva: usize,
+    /// The 17 bytes there.
+    pub old: &'static [u8],
+    /// The register that holds the lock's address there: `rdi`, else `rbx`.
+    pub lock_in_rdi: bool,
+    /// Whether `r14` holds the entry pushed there (a job's slot: its phase
+    /// record at +0, the phase's number at +8); else the entry is a null.
+    pub slot_in_r14: bool,
+}
+
 /// The title's statements that a range of its graphics heap (regions R2 to
 /// R4) is written, for the heap as a card buffer (`larp_gpu` `heapfeed`).
 /// Each function is reached only by direct
@@ -1234,6 +1302,10 @@ pub struct Hooks {
     /// create the title's second batch of pipelines, and it ends by
     /// waiting for all its pipeline jobs (`shd_pso_jobs_wait_all`).
     pub render_phases_create: Option<Function>,
+    /// The parallel render phases' queue ([`PhaseJobs`]).
+    pub phase_jobs: Option<PhaseJobs>,
+    /// The recording contexts' command-buffer chunks ([`CommandChunks`]).
+    pub command_chunks: Option<CommandChunks>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -1495,6 +1567,49 @@ const HOOKS: &[Hooks] = &[Hooks {
     // `push r15`, `push r14`, `push rsi`, `push rdi`; `push rbx` and
     // `sub rsp, 40h` follow.
     render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
+    // The job runner: `push r15`, `push r14`, `push r13`, `push r12`; `push
+    // rsi` ... `sub rsp, 28h` follow. The ring at 0x9C3_BA30 is taken from at
+    // 0x9C3_BE4C and counted at 0x9C3_BE50 under the lock at 0x9C3_BE30
+    // (`frame_subrender_worker_main`, `frame_run_render_phases`); a job holds
+    // its phase record at +0 and that record's number (+0x1C) at +8.
+    phase_jobs: Some(PhaseJobs {
+        run: Function { rva: 0x43C_4370, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        lock: 0x9C3_BE30,
+        lock_fn: 0x4E9_B640,
+        unlock_fn: 0x4E9_B630,
+        ring: 0x9C3_BA30,
+        taken: 0x9C3_BE4C,
+        queued: 0x9C3_BE50,
+        pushed: 0x9C3_BE48,
+        id: 8,
+        full_checks: &[
+            // `frame_run_render_phases`, a barrier's nulls (one a thread).
+            QueueFullCheck {
+                rva: 0x43C_3B46,
+                old: &[0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: false,
+            },
+            // `frame_run_render_phases`, a parallel phase's job.
+            QueueFullCheck {
+                rva: 0x43C_3C7C,
+                old: &[0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: true,
+            },
+            // The recording threads' shutdown (rva 0x43C_30F0), a null a thread.
+            QueueFullCheck {
+                rva: 0x43C_3155,
+                old: &[0x8B, 0x05, 0xF5, 0x8C, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00],
+                lock_in_rdi: true,
+                slot_in_r14: false,
+            },
+        ],
+    }),
+    command_chunks: Some(CommandChunks {
+        new_chunk: Function { rva: 0x49B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        spare: 0x9C3_D7EC,
+    }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
