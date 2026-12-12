@@ -1866,8 +1866,8 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The passes since the report line last took them, the microseconds they
-/// took, and the longest one's (`crate::host`'s line on the once-a-frame
-/// work, in every build).
+/// took, and the longest one's (`crate::host`'s `passes_line`, in every
+/// build).
 pub(crate) static HEAP_PASS_SPENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `LARP_HEAP_PASS_LIGHT`: whether the pass over the view heap's buffer

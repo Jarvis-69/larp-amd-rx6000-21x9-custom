@@ -1909,6 +1909,39 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The mip handles' part of the submissions ([`Host::mips_send`]) since
+/// [`passes_line`] last took them, in every build: the submissions that had
+/// one; the textures the submitting thread made there (or waited for), none
+/// having made them early; the microseconds it took, and the longest one's;
+/// the most uploads, copies and exchanges one of them had.
+static MIPS_SENT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The line, in every build, of what the once-a-frame work that the switches
+/// `LARP_HEAP_PASS_LIGHT` and `LARP_TEX_AHEAD` change took since the last
+/// such line: the passes over the view heap's buffer views
+/// (`crate::draw::State::heap_buffers`), and the mip handles' textures and
+/// copies (`crate::mips`). A whole run's frame rate moves more with the
+/// place and the hour than by either: this line says each on its own.
+fn passes_line() {
+    let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, Ordering::Relaxed);
+    let [passes, pass_us, pass_most] = crate::draw::HEAP_PASS_SPENT.each_ref().map(take);
+    let [sends, made, send_us, send_most, ops_most] = MIPS_SENT.each_ref().map(take);
+    let [ahead, left] = crate::mips::EARLY_SAID.each_ref().map(take);
+    if passes + sends + ahead == 0 {
+        return;
+    }
+    let ms = |us: u64, n: u64| us as f64 / 1e3 / n.max(1) as f64;
+    tracing::info!(
+        "since the last such line: {passes} passes over the heap's buffer views, {:.2} ms each, the longest {:.1} ms; mip \
+         textures: {ahead} made ahead, {made} by the submitting thread ({left} times one was not taken ahead for the \
+         limits), their copies in {sends} submissions, {:.2} ms each, the longest {:.1} ms, at most {ops_most} operations",
+        ms(pass_us, passes),
+        ms(pass_most, 1),
+        ms(send_us, sends),
+        ms(send_most, 1),
+    );
+}
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued on either
 /// host queue; how much of that while the thread that holds the submission
@@ -8583,6 +8616,7 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        let (started, queued) = (std::time::Instant::now(), ops.len() as u64);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -8592,6 +8626,9 @@ impl Host {
         fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
+            }
+            if hosted.made().is_none() && !hosted.unmade() {
+                MIPS_SENT[1].fetch_add(1, Ordering::Relaxed);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
@@ -8731,6 +8768,11 @@ impl Host {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
+        let took = started.elapsed().as_micros() as u64;
+        MIPS_SENT[0].fetch_add(1, Ordering::Relaxed);
+        MIPS_SENT[2].fetch_add(took, Ordering::Relaxed);
+        MIPS_SENT[3].fetch_max(took, Ordering::Relaxed);
+        MIPS_SENT[4].fetch_max(queued, Ordering::Relaxed);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -14902,6 +14944,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            passes_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
