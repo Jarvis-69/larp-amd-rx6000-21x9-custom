@@ -641,47 +641,6 @@ fn twin_texture(
     }))
 }
 
-/// A depth texture of typeless format `format` that the title's shaders
-/// write too, and its twin.
-#[cfg(test)]
-pub(crate) fn depth_and_twin_for_test(format: u32) -> Option<(std::sync::Arc<HostTexture>, std::sync::Arc<Twin>)> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    let desc = ResourceDesc {
-        dimension: 3,
-        alignment: 0,
-        width: 64,
-        height: 64,
-        depth_or_array_size: 1,
-        mip_levels: 1,
-        format,
-        sample_count: 1,
-        sample_quality: 0,
-        layout: 0,
-        flags: 6,
-    };
-    let depth = ResourceDesc { flags: 2, ..desc };
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `twin_texture`; the
-    // out pointer is ours.
-    unsafe {
-        crate::host::host()?
-            .device
-            .CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                std::ptr::from_ref(&depth).cast(),
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut texture,
-            )
-            .ok()?;
-    }
-    let texture = texture?;
-    let twin = twin_texture(&desc, &texture)?;
-    Some((std::sync::Arc::new(HostTexture::for_test(texture)), twin))
-}
-
 /// The typeless format of a format's family (itself if it has none).
 pub(crate) fn family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [

@@ -3198,17 +3198,15 @@ impl State {
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
-        if list.takes_graphics("render targets") {
-            // SAFETY: an open list; the views were just made.
-            unsafe {
-                list.list.OMSetRenderTargets(
-                    rtvs.len() as u32,
-                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                    false,
-                    dsv.as_ref().map(std::ptr::from_ref),
-                )
-            };
-        }
+        // SAFETY: an open list; the views were just made.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
         self.scratch.rtvs = rtvs;
     }
 
@@ -3347,12 +3345,6 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
-        if list.compute {
-            // A compute list has none of the state below, and one that sets
-            // render targets does not close (amd-4.6.1-test.22 ended so at
-            // its first async compute list cut at a wait, while loading).
-            return;
-        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3717,9 +3709,6 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
-        if !compute && !list.takes_graphics("a draw") {
-            return false;
-        }
         let l = &list.list;
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.

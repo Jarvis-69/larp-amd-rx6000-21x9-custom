@@ -281,23 +281,7 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-/// Direct host lists first, then compute ones ([`compute_kind`]): a host
-/// list keeps its type, so it is used again only for a title list of that
-/// type.
-static IDLE: [std::sync::Mutex<(Vec<Idle>, u64)>; 2] =
-    [std::sync::Mutex::new((Vec::new(), 0)), std::sync::Mutex::new((Vec::new(), 0))];
-
-/// Whether a title list of queue kind `kind` (`D3D12_COMMAND_LIST_TYPE`)
-/// records into compute host lists: those of the compute host queue when it
-/// is a compute queue (`crate::queues::async_compute`).
-pub(super) fn compute_kind(kind: u32) -> bool {
-    crate::queues::allocator_kind(crate::queues::for_kind(kind)) == crate::allocators::COMPUTE
-}
-
-/// [`IDLE`]'s pool of host lists of the type `compute` says.
-fn idle_of(compute: bool) -> &'static std::sync::Mutex<(Vec<Idle>, u64)> {
-    &IDLE[usize::from(compute)]
-}
+static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -322,40 +306,38 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), of the type a
-/// title list of queue kind `kind` records into, if one is kept.
-fn idle_list(kind: u32) -> Option<crate::host::HostList> {
-    let mut idle = idle_of(compute_kind(kind)).lock().unwrap_or_else(|e| e.into_inner());
+/// A host list that has run and was given back ([`IDLE`]), if one is kept.
+fn idle_list() -> Option<crate::host::HostList> {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut of a title list of queue kind `kind`): one that has
-/// run, or a new one.
-fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
-    match idle_list(kind) {
+/// the part after a cut): one that has run, or a new one.
+fn fresh_list() -> Option<crate::host::HostList> {
+    match idle_list() {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list_of_kind(true, kind).ok()?;
+            let mut list = h.new_list().ok()?;
             list.mark_title();
             Some(list)
         }),
     }
 }
 
-/// A closed host list on no allocator, for a title list (of queue kind
-/// `kind`) whose host side a submission takes: the title's next call on its
-/// list is a reset, which opens it on the thread that records ([`reset`]).
-/// One that has run, or a new one.
-fn spare_list(kind: u32) -> Option<crate::host::HostList> {
-    idle_list(kind).or_else(|| {
+/// A closed host list on no allocator, for a title list whose host side a
+/// submission takes: the title's next call on its list is a reset, which
+/// opens it on the thread that records ([`reset`]). One that has run, or a
+/// new one.
+fn spare_list() -> Option<crate::host::HostList> {
+    idle_list().or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_list_of_kind(false, kind).ok()?;
+            let mut list = h.new_closed_list().ok()?;
             list.mark_title();
             Some(list)
         })
@@ -371,7 +353,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let mut projected = [false, true].map(|c| idle_of(c).lock().unwrap_or_else(|e| e.into_inner()).0.len());
+        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
@@ -383,8 +366,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            let pool = usize::from(host.compute);
-            if projected[pool] >= IDLE_MOST.0 {
+            if projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -392,7 +374,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             host.release();
             let bytes = host.scratch_kept();
             to_idle.push((host, bytes));
-            projected[pool] += 1;
+            projected += 1;
         }
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,9 +386,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 }
             }
         }
-        for (host, bytes) in to_idle {
-            {
-                let mut idle = idle_of(host.compute).lock().unwrap_or_else(|e| e.into_inner());
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes) in to_idle {
                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
@@ -434,8 +416,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        let pool = idle_of(host.compute);
-        if pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -444,7 +425,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
@@ -492,7 +473,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list(list.kind) else {
+    let Some(fresh) = fresh_list() else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -587,7 +568,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list(list.kind) else {
+    let Some(fresh) = fresh_list() else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -681,12 +662,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
+        let Some(fresh) = spare_list() else {
+            continue;
+        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(fresh) = spare_list(list.kind) else {
-            continue;
-        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -776,12 +757,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
+        let Some(fresh) = spare_list() else {
+            continue;
+        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(fresh) = spare_list(list.kind) else {
-            continue;
-        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -919,7 +900,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         host: match made {
-            Made::Title => crate::host::host().and_then(|h| match h.new_list_of_kind(true, kind) {
+            Made::Title => crate::host::host().and_then(|h| match h.new_list() {
                 Ok(mut list) => {
                     list.mark_title();
                     Some(list)
@@ -930,7 +911,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                 }
             }),
             Made::Front => None,
-            Made::Back => spare_list(kind),
+            Made::Back => spare_list(),
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -1765,9 +1746,6 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        if !list.takes_graphics("a resolve") {
-            return;
-        }
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1830,9 +1808,6 @@ extern "system" fn clear_rtv(
     ) else {
         return;
     };
-    if !list.takes_graphics("a colour clear") {
-        return;
-    }
     // SAFETY: the title passes four floats (null is tolerated).
     let Some(color) = (unsafe { color.as_ref() }) else {
         return;
@@ -1884,9 +1859,6 @@ extern "system" fn clear_dsv(
     ) else {
         return;
     };
-    if !list.takes_graphics("a depth clear") {
-        return;
-    }
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
@@ -2907,8 +2879,6 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
-#[cfg(test)]
-mod compute_tests;
 mod thin;
 
 /// Whether list calls are written down and translated by threads of ours

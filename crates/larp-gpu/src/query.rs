@@ -310,12 +310,6 @@ impl Queries {
         if self.open.is_empty() {
             return;
         }
-        if !list.takes_graphics("an occlusion query") {
-            for q in &mut self.open {
-                q.lost = true;
-            }
-            return;
-        }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
             match take_chunk() {

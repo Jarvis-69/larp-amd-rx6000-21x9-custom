@@ -297,16 +297,8 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 
 
-/// Lists of ours no recording uses, by the type of their host lists: direct,
-/// and compute (a title compute list's when the compute host queue is a
-/// compute queue, `super::compute_kind`). A list's host lists keep their
-/// type, so a list is used again only for a title list of that type.
-static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
-
-/// The place in [`BACKS`] of a list of ours for a title list of `kind`.
-fn backs_of(kind: u32) -> &'static Mutex<Vec<usize>> {
-    &BACKS[usize::from(super::compute_kind(kind))]
-}
+/// Lists of ours no recording uses.
+static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -444,11 +436,8 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
-            // SAFETY: `back_list` made it with `Box::into_raw`; only this
-            // recording used it.
-            let kind = unsafe { (*(inner.back as *const List)).kind };
             let keep = {
-                let mut backs = held(backs_of(kind));
+                let mut backs = held(&BACKS);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -461,9 +450,8 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(backs_of(kind)).pop() {
-        // SAFETY: a list of ours nobody uses, its host lists of the type
-        // `kind`'s are ([`BACKS`]).
+    if let Some(back) = held(&BACKS).pop() {
+        // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
