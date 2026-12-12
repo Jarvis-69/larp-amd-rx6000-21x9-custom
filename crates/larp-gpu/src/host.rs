@@ -11871,8 +11871,15 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // (The programs are noted with device-removed data on.)
+            let last: Vec<String> = {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                notes.iter().rev().take(6).map(|(what, _)| what.chars().take(120).collect()).collect()
+            };
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list ({}) did not close ({e}): a command recorded into it was invalid; the title's last \
+                 commands in it, the latest first: {last:?}",
+                if self.compute { "compute" } else { "direct" }
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -12372,6 +12379,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        if !self.takes_graphics("a depth plane drawn from its twin") {
+            return;
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             if twin.enhanced {
@@ -12573,6 +12583,24 @@ impl HostList {
     /// Whether this host list is owned by a title command list (`crate::list`).
     pub(crate) fn is_title(&self) -> bool {
         self.title
+    }
+
+    /// Whether the list takes `what`, a command of the graphics queue's own
+    /// (render targets, clears, resolves, draws, occlusion queries). Not a
+    /// compute list (`crate::queues::async_compute`): D3D12 refuses to close
+    /// one that holds targets, a clear, a resolve or an occlusion query, and
+    /// no compute queue runs a draw. Left out there, each kind said once.
+    pub(crate) fn takes_graphics(&self, what: &'static str) -> bool {
+        if !self.compute {
+            return true;
+        }
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&what) {
+            said.push(what);
+            tracing::warn!(what, "host queues: a graphics command on a compute list, left out (LARP_ASYNC_COMPUTE; said once a kind)");
+        }
+        false
     }
 
     /// Notes that a buffer or global barrier was recorded on this list.

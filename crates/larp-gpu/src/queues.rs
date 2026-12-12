@@ -101,13 +101,18 @@ pub(crate) fn async_compute() -> bool {
         let asked = std::env::var("LARP_ASYNC_COMPUTE")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        let on = asked && !one();
+        // (Submissions waited for one by one all run on the graphics queue,
+        // `crate::host::Host::execute`, which takes no compute list.)
+        let on = asked && !one() && crate::host::late();
         if on {
             tracing::info!(
                 "host queues: the title's compute queues run on a compute queue of the card's, beside the graphics queue (LARP_ASYNC_COMPUTE)"
             );
         } else if asked {
-            tracing::info!("host queues: LARP_ASYNC_COMPUTE asked, but one queue (LARP_ONE_QUEUE=1): no compute queue");
+            tracing::info!(
+                "host queues: LARP_ASYNC_COMPUTE asked, but one queue (LARP_ONE_QUEUE=1) or submissions waited for \
+                 (LARP_GPU_TIMING): no compute queue"
+            );
         }
         on
     })

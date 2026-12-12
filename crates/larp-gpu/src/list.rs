@@ -1765,6 +1765,9 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        if !list.takes_graphics("a resolve") {
+            return;
+        }
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1827,6 +1830,9 @@ extern "system" fn clear_rtv(
     ) else {
         return;
     };
+    if !list.takes_graphics("a colour clear") {
+        return;
+    }
     // SAFETY: the title passes four floats (null is tolerated).
     let Some(color) = (unsafe { color.as_ref() }) else {
         return;
@@ -1878,6 +1884,9 @@ extern "system" fn clear_dsv(
     ) else {
         return;
     };
+    if !list.takes_graphics("a depth clear") {
+        return;
+    }
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
@@ -2898,6 +2907,8 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+#[cfg(test)]
+mod compute_tests;
 mod thin;
 
 /// Whether list calls are written down and translated by threads of ours
